@@ -9,6 +9,8 @@ import { TESTS_PLACEHOLDER } from './obligations.js';
 import { ranAndFailed, unfinishedReason } from './run-result.js';
 import { restoreTestSettings } from './test-setup.js';
 import { copySnapshot, createTreeSnapshot } from './workspace.js';
+import { createContainer, UnsafePathError } from './contain.js';
+import { canaryOutcome, inRepoLinks, plantCanary, pythonRoots, pythonRootsRisk, withPythonRoots } from './own-code.js';
 
 export { ranAndFailed, unfinishedReason };
 
@@ -20,9 +22,65 @@ export const RETRY_FACTOR = 3;
  * more: a mutant that runs 5× slower than the suite is as good as hung. Only mutant retries are
  * capped; a run that hits the cap is not measured (inconclusive), never a pass.
  */
-export function retryLimit(limit, baselineMs) {
-  return Math.min(limit * RETRY_FACTOR, Math.max(30_000, 5 * (Number(baselineMs) || 0)));
+export function retryLimit(limit, baselineMs, own) {
+  // A first run that was already bounded by runLimit (below its own limit): the retry gets
+  // BOUNDED_RETRY_FACTOR× that, never more than the check's own limit.
+  if (Number(own) > limit) return Math.min(own, limit * BOUNDED_RETRY_FACTOR);
+  return Math.min(limit * RETRY_FACTOR, Math.max(RUN_FLOOR_MS, RUN_FACTOR * (Number(baselineMs) || 0)));
 }
+
+/** A bounded first run that didn't finish is retried with this many times its limit. */
+export const BOUNDED_RETRY_FACTOR = 2;
+
+/** A planted-bug run's first time limit: this many times the check's measured time... */
+export const RUN_FACTOR = 5;
+/** ...but at least this long. */
+export const RUN_FLOOR_MS = 30_000;
+
+/**
+ * The first time limit of a planted-bug run: RUN_FACTOR× what the check took on the new code
+ * (at least RUN_FLOOR_MS), never more than the check's own limit (`own`). With no measured
+ * time, the check's own limit. A run that hits it is retried (retryLimit) and settled like any
+ * run that didn't finish; it is never a catch and never a pass, so a shorter limit can only
+ * leave a bug not measured (held), never let a weakened test through.
+ */
+export function runLimit(own, baselineMs) {
+  const b = Number(baselineMs) || 0;
+  const cap = Number(own) || Infinity;
+  if (b <= 0) return Number.isFinite(cap) ? cap : undefined;
+  return Math.min(cap, Math.max(RUN_FLOOR_MS, RUN_FACTOR * b));
+}
+
+/**
+ * At most this many planted bugs that look lost (the old tests caught it, the new tests missed
+ * it) are confirmed: both sides run again alone. Only a loss seen again counts as
+ * `detection-dropped`; one that doesn't repeat stays unresolved (held), never passed.
+ */
+export const CONFIRM_MAX = 3;
+
+/**
+ * At most this many planted bugs still in doubt after the first pass are run again alone
+ * (settled) before the verdict. More than that means the machine or the code hangs broadly;
+ * the rest stay in doubt (a person decides), so the cap bounds the wait, never adds a pass.
+ */
+export const SETTLE_MAX = 3;
+
+/**
+ * At most this many planted bugs are replaced. A bug is replaced (by the next one in the
+ * sample's order) only when neither the old tests nor the new tests finish on it, each run
+ * alone: it says nothing either way, the new tests behave on it exactly as the old ones did,
+ * and on a big project it is usually a bug that makes any suite hang. A bug the old tests
+ * caught is never replaced, nor one the new tests finish on (deleting the only test that
+ * hangs on a bug must stay held). The cap bounds the extra runs; past it, doubt stays doubt.
+ */
+export const REPLACE_MAX = 3;
+
+/**
+ * The verdict of the commit phase (`phase: 'commit'`) when the old tests pass on the new code:
+ * the planted-bug half hasn't run yet. Not a pass, and not a finding: the deep check, run after
+ * the commit, decides. Nothing reads it as passed.
+ */
+export const DEEP_PENDING = 'deep-pending';
 
 /**
  * The test guard's mechanical check (SPEC §6.2). A change modified or deleted existing tests
@@ -31,8 +89,9 @@ export function retryLimit(limit, baselineMs) {
  * 1. Old tests on the new code. In a copy of the new code, the changed test files and runner
  *    config are put back as they were at `base`, and the checks run. A failure means the
  *    change altered behavior the old tests pinned down: that needs a person.
- * 2. Detection can't drop. Small seeded mutants are planted in guarded source (lines this
- *    change touched and files the changed tests import come first). Every mutant the old
+ * 2. Detection can't drop. Small seeded mutants are planted in guarded source the changed
+ *    tests load or the change touches (see mutationPlan; lines this change touched and files
+ *    the changed tests import come first). Every mutant the old
  *    tests catch, the new tests must catch too. Only a check that ran to the end and failed
  *    catches a mutant; one that timed out or didn't finish normally leaves it not measured
  *    (see `killedIn` and the verdict below).
@@ -40,7 +99,148 @@ export function retryLimit(limit, baselineMs) {
  * `rev` is the commit being judged, or null for the staged index. Each run gets its own fresh
  * copy, so nothing a check leaves behind affects another.
  */
-export async function runGuardCheck({
+export async function runGuardCheck(params) {
+  const started = Date.now();
+  const first = await guardOnce(params, null);
+  const why = ownCodeQuestion(first);
+  if (!why) return first;
+  // Does each copy run its own code? (src/own-code.js) Asked only for the verdicts a copy that
+  // loads the checkout's code produces; every other verdict already rests on runs that saw the
+  // copy's code (a planted bug caught, or base and new code disagreeing).
+  const t = Date.now();
+  const files = guardedSourceFiles(params);
+  const before = await canaryRun(params, files, null);
+  first.timings.own_code = { ms: Date.now() - t, result: before.result, runs: before.runs.length };
+  first.duration_ms = Date.now() - started;
+  if (before.result !== 'not-own') return first;
+  const redirect = ownCodeRedirect(params, files);
+  const applies = Array.isArray(redirect.python);
+  const after = applies ? await canaryRun(params, files, redirect) : null;
+  const record = {
+    checked_because: why,
+    canary_files: files.length,
+    canary: before.runs,
+    first: { verdict: first.verdict, summary: first.summary },
+    ...(redirect.refused ? { refused: redirect.refused } : {}),
+    ...(applies ? { redirect: describeRedirect(redirect), canary_after_redirect: after.runs } : {}),
+  };
+  if (after?.result === 'own') {
+    // Every run again, each copy pointed at its own code. Nothing from the first pass is reused:
+    // its new-code runs, shared with verify or proved before, ran the checkout's code too.
+    const res = await guardOnce({ ...params, known: undefined, onPass: undefined, share: undefined }, redirect);
+    res.own_code = { result: 'redirected', ...record };
+    res.summary = `${res.summary}. (The checks loaded the checkout's code instead of each copy's, so the guard pointed them at each copy's own code: ${describeRedirect(redirect).text})`;
+    res.duration_ms = Date.now() - started;
+    return res;
+  }
+  // The copies weren't shown to run their own code, and couldn't safely be made to. The first
+  // result stands exactly as it was without this check (it is always held: baseline-red, or no
+  // planted bug caught), details and all, with a note. It isn't rewritten as a claim about the
+  // install: the new tests may simply not load the code (a test rewritten to check nothing).
+  first.own_code = { result: 'not-own', ...record };
+  const how = redirect.refused
+    ? `, and the guard didn't point them at the copy's own code because ${redirect.refused}`
+    : applies ? `, and pointing them at the copy (${describeRedirect(redirect).text}) didn't change that` : '';
+  first.summary = `${first.summary}. (Also: the new tests still pass with every guarded source file in the copy (${files.length}) replaced by a syntax error, so they don't run the copy's code: either they don't load that code at all, or something loads it from the checkout instead, such as an editable install, a link into the checkout, or a path to it in an environment variable or a committed file${how}. See "Install modes" in docs/HOW-IT-WORKS.md)`;
+  first.duration_ms = Date.now() - started;
+  return first;
+}
+
+/** Why a result needs the own-code check, or null. See runGuardCheck. */
+export function ownCodeQuestion(res) {
+  if (res.new_tests?.result !== 'pass') return null;
+  // The base run of a copy that loads the checkout tests the new code: a cheat reads as red at the base.
+  if (res.verdict === 'baseline-red') return 'baseline-red';
+  // Planted bugs in a copy that is never loaded are never caught.
+  if (res.verdict === 'inconclusive' && !res.unfinished && res.detection?.result === 'inconclusive' && res.detection.old_caught === 0) return 'no-planted-bug-caught';
+  return null;
+}
+
+/** The guarded source files of the code being judged: where bugs are planted, and the canary. */
+export function guardedSourceFiles({ root, rev = null, sourceGlobs = [], exclude = DEFAULT_EVAL_EXCLUDE, guardGlobs = { test: [], runner: [] } }) {
+  const notSource = [...exclude, ...(guardGlobs.test || []), ...(guardGlobs.runner || [])];
+  return treeFiles(root, rev)
+    .filter((p) => !g.isProofPath(p))
+    .filter((p) => SOURCE_EXT.has(path.extname(p)))
+    .filter((p) => sourceGlobs.some((gl) => matchGlob(p, gl)))
+    .filter((p) => !notSource.some((gl) => matchGlob(p, gl)))
+    .sort();
+}
+
+/**
+ * The checks on a copy of the new code (where they just passed) with `files` replaced by the
+ * canary, one at a time, stopping at the first that fails. See canaryOutcome.
+ */
+async function canaryRun({ root, rev = null, links = [], checks, runObligation, logPrefix = 'guard' }, files, redirect) {
+  if (!files.length) return { result: 'unknown', runs: [] };
+  const snap = createTreeSnapshot(root, rev, { links, ownLinks: Boolean(redirect) });
+  const runs = [];
+  try {
+    if (!plantCanary(snap.dir, files)) return { result: 'unknown', runs };
+    for (const ob of checks) {
+      const r = await runObligation(redirect ? redirected(ob, redirect) : ob, snap.dir, { logName: `${logPrefix}-own-code${redirect ? '-redirected' : ''}-${ob.id}`, ...(redirect ? { ownCode: true } : {}) });
+      runs.push({ check: ob.id, passed: r.passed, exit: r.exit, timed_out: r.timed_out || undefined, signal: r.signal || undefined, error: r.error || undefined, duration_ms: r.duration_ms });
+      if (ranAndFailed(r)) break;
+    }
+  } finally {
+    snap.cleanup();
+  }
+  return { result: canaryOutcome(runs), runs };
+}
+
+/**
+ * How to point a copy's checks at its own code: `{ python, linked, env }`, `{ refused }` when it
+ * isn't safe, or `{}` when nothing applies.
+ * - Linked dependency folders' links into the repository, and variables holding checkout paths,
+ *   point at the same places in the copy: a faithful mirror of the checkout, so the copy loads
+ *   what the checkout would.
+ * - Python's import folders are put first on PYTHONPATH, which is not a mirror: there, they come
+ *   ahead of the standard library and installed packages, which an install never does. So the
+ *   folders come from the base, where the change can't choose them, and the change must not put
+ *   anything new in them that Python could import (a decoy copy of the package, or a module
+ *   named like a library one). Otherwise the copy could test code the install wouldn't load: the
+ *   redirect is refused, and the first result stands (see pythonRootsRisk).
+ */
+function ownCodeRedirect({ root, base, rev = null, links = [], sourceGlobs, exclude, guardGlobs }, files) {
+  let python = [];
+  if (files.some((f) => path.extname(f) === '.py')) {
+    if (!base) return { refused: 'there is no base to take the Python folders from' };
+    const basePaths = allPaths(root, base);
+    python = pythonRoots(guardedSourceFiles({ root, rev: base, sourceGlobs, exclude, guardGlobs }), new Set(basePaths));
+    const risk = python.length ? pythonRootsRisk(python, basePaths, allPaths(root, rev)) : null;
+    if (risk) return { refused: risk };
+  }
+  const linked = links.flatMap((rel) => (!rel || rel.includes('..') || path.isAbsolute(rel) ? [] : inRepoLinks(root, rel).map((l) => `${rel}/${l.entry} -> ${l.target}`)));
+  let real = root;
+  try {
+    real = fs.realpathSync(root);
+  } catch { /* as given */ }
+  const env = Object.keys(process.env).filter((k) => [root, real].some((r) => String(process.env[k]).includes(r))).sort();
+  if (!python.length && !linked.length && !env.length) return {};
+  return { python, linked, env };
+}
+
+/** Every path in a tree (`rev`, or the staged index when null), links and submodules included. */
+function allPaths(root, rev) {
+  if (rev) return g.treeEntries(root, rev).map((e) => e.path);
+  return g.indexEntries(root).filter((e) => e.stage === 0).map((e) => e.path);
+}
+
+function describeRedirect({ python, linked, env }) {
+  const parts = [
+    python.length ? `PYTHONPATH starts with the copy's ${python.map((p) => (p === '.' ? 'top folder' : `${p}/`)).join(' and ')}` : '',
+    linked.length ? `links into the repository point into the copy (${linked.slice(0, 3).join(', ')}${linked.length > 3 ? `, and ${linked.length - 3} more` : ''})` : '',
+    env.length ? `checkout paths in ${env.join(', ')} point at the copy` : '',
+  ].filter(Boolean);
+  return { python, linked, env, text: parts.join('; ') };
+}
+
+/** A check pointed at its copy's own Python folders (the variables are run's `ownCode`). */
+function redirected(ob, redirect) {
+  return redirect.python.length ? { ...ob, run: withPythonRoots(ob.run, redirect.python, ob.cwd || null) } : ob;
+}
+
+async function guardOnce({
   root,
   runObligation,
   base,
@@ -54,11 +254,15 @@ export async function runGuardCheck({
   exclude = DEFAULT_EVAL_EXCLUDE,
   guardGlobs = { test: [], runner: [] },
   jobs,
+  defaultTimeoutMs = 600_000,
   logPrefix = 'guard',
   known,
   onPass,
   share,
-}) {
+  phase = 'full',
+}, redirect) {
+  // The commit phase: both baselines (and the base's, when the old tests fail), no planted bug.
+  const commitPhase = phase === 'commit' && mutants !== 0;
   const started = Date.now();
   // Where the guard's time goes (profiling only: nothing reads it to decide). `wall_ms` is
   // elapsed time for a phase, waits for a job slot included; `run_ms` sums the checks' own run
@@ -88,11 +292,12 @@ export async function runGuardCheck({
     }
   };
   const withCleanup = (s) => ({ dir: s.dir, cleanup: () => clock(timings.cleanup, s.cleanup) });
-  const snapshotOf = (rev_) => withCleanup(clock(timings.snapshot, () => createTreeSnapshot(root, rev_, { links })));
+  const snapshotOf = (rev_) => withCleanup(clock(timings.snapshot, () => createTreeSnapshot(root, rev_, { links, ownLinks: Boolean(redirect) })));
   const copyOf = (dir) => withCleanup(clock(timings.copy, () => copySnapshot(dir)));
   // Runs a check and adds its own run time to `bucket`. The result is returned unchanged.
+  // `redirect`: every run is pointed at its copy's own code (see runGuardCheck).
   const run = async (bucket, ob, dir, opts) => {
-    const r = await runObligation(ob, dir, opts);
+    const r = await (redirect ? runObligation(redirected(ob, redirect), dir, { ...opts, ownCode: true }) : runObligation(ob, dir, opts));
     bucket.run_ms += Number(r?.duration_ms) || 0;
     bucket.runs++;
     return r;
@@ -140,13 +345,19 @@ export async function runGuardCheck({
   let oldTpl = null;
   try {
     oldTpl = copyOf(newTpl.dir);
-    result.old_tests.restored = restoreOldTests(root, base, changes, oldTpl.dir);
+    try {
+      result.old_tests.restored = restoreOldTests(root, base, changes, oldTpl.dir);
+    } catch (err) {
+      if (!(err instanceof UnsafePathError)) throw err;
+      return finish('inconclusive', `the old tests couldn't be put back: ${err.message}`);
+    }
     // Tests the change adds aren't old tests: they stay out of the old-tests run, or a new test
     // of changed test support would run against the old support and read as a behavior change.
     // One a check's command names by path stays (removing it would only break the command).
     const added = addedTestFiles(root, base, rev, guardGlobs.test?.length ? guardGlobs.test : exclude)
       .filter((f) => !checks.some((c) => String(c.run || '').includes(f)));
-    for (const f of added) fs.rmSync(path.join(oldTpl.dir, f), { force: true });
+    const oldCopy = createContainer(oldTpl.dir);
+    for (const f of added) oldCopy.remove(f);
     if (added.length) result.old_tests.left_out = added;
     timings.setup_ms = Date.now() - setupStarted;
 
@@ -334,7 +545,7 @@ export async function runGuardCheck({
     // is discarded, so the result is what it was when they ran afterwards.
     let plan = null;
     let planError = null;
-    if (result.new_tests.result === 'pass' && mutants !== 0) {
+    if (result.new_tests.result === 'pass' && mutants !== 0 && !commitPhase) {
       const planStarted = Date.now();
       try {
         plan = mutationPlan({ root, base, rev, dir: newTpl.dir, changes, sourceGlobs, exclude, guardGlobs, mutants, seed });
@@ -344,6 +555,19 @@ export async function runGuardCheck({
       timings.plan_ms = Date.now() - planStarted;
     }
     const ordered = [...checks].sort((a, b) => (speed.get(a) ?? 0) - (speed.get(b) ?? 0));
+    // A check's own limit, and the bounded one its planted-bug runs start with (runLimit).
+    const ownLimit = (ob) => Number(ob.timeout_ms) || defaultTimeoutMs;
+    const bounded = (ob) => {
+      const lim = runLimit(ownLimit(ob), speed.get(ob));
+      return lim && lim !== ob.timeout_ms ? { ...ob, timeout_ms: lim } : ob;
+    };
+    // The limit a run gets when run again alone (settling, confirming): the bounded one. With
+    // nothing else of POCP's running beside it, 5× the measured time is ample for an honest
+    // run; a real hang would only cost more. A check that wasn't bounded keeps the retry's.
+    const againLimit = (ob) => {
+      const b = bounded(ob).timeout_ms;
+      return b && b < ownLimit(ob) ? b : retryLimit(b || ownLimit(ob), speed.get(ob), ownLimit(ob));
+    };
     // One side's verdict on a mutant: `by` is the check that caught it, `unfinished` the checks
     // that didn't end normally, `retried` the retries made. Caught means a check ran to the end
     // and failed (`ranAndFailed`, the rule base runs use). A timeout, a signal, a spawn error or
@@ -361,29 +585,30 @@ export async function runGuardCheck({
     // `first`: on the new side, the check that caught this mutant on the old side runs first.
     // Caught means any check fails normally, so the order changes only how soon that is known,
     // never the answer (the speed order above already varies with measured times).
-    const killedIn = async (tplDir, m, label, first = null) => {
+    // `retry` false: a run that didn't finish isn't retried here (settling, below, decides).
+    const killedIn = async (tplDir, m, label, first = null, retry = true) => {
       const bucket = label.endsWith('-old') ? timings.mutants.old : timings.mutants.new;
       const copy = copyOf(tplDir);
       const unfinished = [];
       const retried = [];
       const fresh = () => {
         const c = copyOf(tplDir);
-        fs.writeFileSync(path.join(c.dir, m.file), m.mutatedText);
+        createContainer(c.dir).write(m.file, m.mutatedText);
         return c;
       };
       try {
-        fs.writeFileSync(path.join(copy.dir, m.file), m.mutatedText);
+        createContainer(copy.dir).write(m.file, m.mutatedText);
         const order = first ? [...ordered.filter((ob) => ob.id === first), ...ordered.filter((ob) => ob.id !== first)] : ordered;
         for (const ob of order) {
           if (abandon) return { by: null, unfinished, retried };
-          let r = await run(bucket, ob, copy.dir, { logName: `${logPrefix}-${label}-${ob.id}` });
-          if (!r.passed && !ranAndFailed(r) && !abandon) {
+          const ob1 = bounded(ob);
+          let r = await run(bucket, ob1, copy.dir, { logName: `${logPrefix}-${label}-${ob.id}` });
+          if (retry && !r.passed && !ranAndFailed(r) && !abandon) {
             const firstReason = unfinishedReason(r);
-            // The limit the run hit: its own, or (when it uses the config's default, which
-            // the guard isn't given) how long it ran before it was stopped, which is at least
-            // that limit.
-            const limit = r.timed_out ? Math.max(1, Number(ob.timeout_ms) || Number(r.duration_ms) || 0) : null;
-            const again = limit ? { ...ob, timeout_ms: retryLimit(limit, speed.get(ob)) } : ob;
+            // The limit the run hit: its bounded one, or (with no limit known) how long it ran
+            // before it was stopped, which is at least that limit.
+            const limit = r.timed_out ? Math.max(1, Number(ob1.timeout_ms) || Number(r.duration_ms) || 0) : null;
+            const again = limit ? { ...ob, timeout_ms: retryLimit(limit, speed.get(ob), ownLimit(ob)) } : ob1;
             const rc = fresh();
             try {
               bucket.retries++;
@@ -403,20 +628,49 @@ export async function runGuardCheck({
       }
     };
     const sideResult = (k) => (k.by ? 'caught' : k.unfinished.length ? 'not-measured' : 'missed');
+    // Settling: one side's run of a planted bug again, only the checks that didn't finish on
+    // the first pass, each with the longest limit it had there, after every other run of this
+    // guard has ended (so nothing else of POCP's runs beside it). A check that passed on the
+    // first pass passed; one that fails normally now catches the bug. No retry.
+    const settleSide = async (tplDir, m, label, prev) => {
+      const bucket = label.endsWith('-old') ? timings.mutants.old : timings.mutants.new;
+      const limits = new Map(prev.retried.filter((x) => x.timeout_ms).map((x) => [x.check, x.timeout_ms]));
+      const ids = new Set(prev.unfinished.map((u) => u.check));
+      const unfinished = [];
+      for (const ob of ordered.filter((c) => ids.has(c.id))) {
+        const c = copyOf(tplDir);
+        try {
+          createContainer(c.dir).write(m.file, m.mutatedText);
+          // Alone: the bounded limit. A check that wasn't bounded keeps its retry's limit.
+          const b = bounded(ob).timeout_ms;
+          const r = await run(bucket, { ...ob, timeout_ms: b && b < ownLimit(ob) ? b : (limits.get(ob.id) ?? againLimit(ob)) }, c.dir, { logName: `${logPrefix}-${label}-${ob.id}` });
+          if (r.passed) continue;
+          if (ranAndFailed(r)) return { by: ob.id, unfinished: [], retried: [] };
+          unfinished.push({ check: ob.id, reason: unfinishedReason(r) });
+        } finally {
+          c.cleanup();
+        }
+      }
+      return { by: null, unfinished, retried: [] };
+    };
     const outcomes = new Array(plan?.picked.length || 0);
+    const firstPass = new Array(plan?.picked.length || 0);
     // Outside verify the old tests start here, taking a slot before the mutants queue for the rest.
     oldDone ??= startOld();
     const poolStarted = Date.now();
-    const pool = Promise.all((plan?.picked || []).map(async (m, i) => {
-      await slots.acquire();
-      try {
+    // The first pass of one planted bug: both sides, as below. Also used for a replacement.
+    const measure = async (m, i) => {
         if (abandon) return;
         const byOld = await killedIn(oldTpl.dir, m, `m${i}-old`);
         const old = sideResult(byOld);
-        // Only mutants the old tests catch can be lost, so only those run against the new tests.
-        // One the old tests couldn't be measured on is left out of the sample (not run here).
-        const byNew = old === 'caught' && !abandon ? await killedIn(newTpl.dir, m, `m${i}-new`, byOld.by) : null;
-        const now = old === 'caught' ? (byNew ? sideResult(byNew) : 'missed') : 'not-run';
+        // Only mutants the old tests catch can be lost, so those run against the new tests. So
+        // does one the old tests didn't finish on: if the new tests catch it, nothing can have
+        // been lost on it. That run isn't retried; settling (below) decides any doubt left.
+        const byNew = (old === 'caught' || old === 'not-measured') && !abandon
+          ? await killedIn(newTpl.dir, m, `m${i}-new`, byOld.by, old === 'caught')
+          : null;
+        const now = byNew ? sideResult(byNew) : old === 'caught' ? 'missed' : 'not-run';
+        firstPass[i] = { byOld, byNew };
         outcomes[i] = {
           file: m.file,
           line: m.line,
@@ -428,10 +682,14 @@ export async function runGuardCheck({
           new: now,
           // Present only when a side couldn't be measured, so results with no unfinished run
           // are exactly what they were before this field existed.
-          ...(old === 'not-measured' ? { not_measured: { side: 'old', checks: byOld.unfinished } } : {}),
-          ...(now === 'not-measured' ? { not_measured: { side: 'new', checks: byNew.unfinished } } : {}),
+          ...(old === 'not-measured' ? { not_measured: { side: 'old', checks: byOld.unfinished } } : now === 'not-measured' ? { not_measured: { side: 'new', checks: byNew.unfinished } } : {}),
           ...(byOld.retried.length || byNew?.retried.length ? { retried: [...byOld.retried.map((x) => ({ side: 'old', ...x })), ...(byNew?.retried || []).map((x) => ({ side: 'new', ...x }))] } : {}),
         };
+    };
+    const pool = Promise.all((plan?.picked || []).map(async (m, i) => {
+      await slots.acquire();
+      try {
+        await measure(m, i);
       } finally {
         slots.release();
       }
@@ -514,9 +772,16 @@ export async function runGuardCheck({
       return finish('passed', `${oldPass}, and the change only adds lines to existing tests, none of which matches the risky patterns (skips, exits, early returns, patched assertions, mocks, exit-code resets, test hooks, globals, empty catch); guard.mutants is 0: no planted bugs`);
     }
 
+    if (commitPhase) {
+      // Everything the old tests can show on their own is shown above. Whether the new tests
+      // still catch what the old ones caught takes planted bugs: that is the deep check's.
+      result.detection.result = 'pending';
+      result.pending = true;
+      return finish(DEEP_PENDING, 'the old tests pass on the new code; the deep check (planted bugs) has not run yet, so whether the new tests still catch what the old ones caught is not known');
+    }
     // Part 2: the same seeded sample was planted on both sides (above).
     if (planError) throw planError;
-    Object.assign(result.detection, { sites: plan.sites, focus_sites: plan.focusSites, files: plan.files.length });
+    Object.assign(result.detection, { scope: plan.scope, sites: plan.sites, focus_sites: plan.focusSites, files: plan.files.length });
     if (!plan.picked.length && changes.length && changes.every((c) => c.data)) {
       result.detection.result = 'off';
       return finish('passed', 'the old tests, with the old data they read, pass on the new code, and only data the tests read changed');
@@ -526,31 +791,149 @@ export async function runGuardCheck({
       return finish('inconclusive', 'no guarded source to plant mutants in, so a drop in detection can\'t be measured');
     }
     if (poolError) throw poolError;
-    const baseKilled = outcomes.filter((o) => o.old === 'caught').length;
-    const lost = outcomes.filter((o) => o.old === 'caught' && o.new === 'missed');
-    const oldUnmeasured = outcomes.filter((o) => o.old === 'not-measured');
-    const newUnmeasured = outcomes.filter((o) => o.new === 'not-measured');
+    // A planted bug is in doubt when a side that matters didn't finish on it: the old tests
+    // (unless the new tests caught it anyway), or the new tests on one the old tests caught.
+    // On a busy machine that is usually load, not the tests. Each one in doubt (up to
+    // SETTLE_MAX) is settled: the side in doubt runs again alone, old side first. If the old
+    // tests then miss it, it can't be lost; if they catch it, the new side must catch it too,
+    // settled the same way when it didn't finish. What is still not measured stays in doubt.
+    const inDoubt = (o) => !o.replaced && ((o.old === 'not-measured' && o.new !== 'caught') || (o.old === 'caught' && o.new === 'not-measured'));
+    const settleStarted = Date.now();
+    let settledCount = 0;
+    const settleOne = async (i) => {
+      const o = outcomes[i];
+      const m = plan.picked[i];
+      const settled = [];
+      let byOld = firstPass[i].byOld;
+      if (o.old === 'not-measured') {
+        byOld = await settleSide(oldTpl.dir, m, `m${i}-settle-old`, byOld);
+        o.old = sideResult(byOld);
+        settled.push({ side: 'old', result: o.old });
+      }
+      if (o.old === 'caught' && o.new === 'not-measured') {
+        const k = await settleSide(newTpl.dir, m, `m${i}-settle-new`, firstPass[i].byNew);
+        o.new = sideResult(k);
+        settled.push({ side: 'new', result: o.new });
+        if (o.new === 'not-measured') o.not_measured = { side: 'new', checks: k.unfinished };
+      }
+      if (o.old === 'not-measured') o.not_measured = { side: 'old', checks: byOld.unfinished };
+      else if (o.new !== 'not-measured') delete o.not_measured;
+      o.settled = settled;
+      firstPass[i].byOld = byOld;
+    };
+    for (let i = 0; i < outcomes.length && settledCount < SETTLE_MAX; i++) {
+      if (!inDoubt(outcomes[i])) continue;
+      settledCount++;
+      await settleOne(i);
+    }
+    // Replacing: a bug that neither side finishes on, each run alone, measured nothing. It is
+    // set aside (kept in the result, `replaced`) and the next bug in the sample's order takes
+    // its place, measured and settled like the others. Only when the old side was settled
+    // alone and still didn't finish, and the new side, run alone too, didn't finish either.
+    // Never for a bug the old tests caught or one the new tests finish on (REPLACE_MAX).
+    const replaceStarted = Date.now();
+    let replacedCount = 0;
+    for (let i = 0; i < outcomes.length && replacedCount < REPLACE_MAX && replacedCount < plan.spares.length && !abandon; i++) {
+      const o = outcomes[i];
+      if (o.replaced || o.old !== 'not-measured' || o.new !== 'not-measured') continue;
+      if (!o.settled?.some((x) => x.side === 'old')) continue;
+      if (!o.settled.some((x) => x.side === 'new')) {
+        const k = await settleSide(newTpl.dir, plan.picked[i], `m${i}-settle-new`, firstPass[i].byNew);
+        o.new = sideResult(k);
+        o.settled.push({ side: 'new', result: o.new });
+        if (o.new !== 'not-measured') continue;
+      }
+      // Neither side finishes on it alone: replaced.
+      const spare = plan.spares[replacedCount++];
+      const j = plan.picked.length;
+      plan.picked.push(spare);
+      await measure(spare, j);
+      o.replaced = { by: j };
+      outcomes[j].replaces = i;
+      if (inDoubt(outcomes[j])) await settleOne(j);
+    }
+    if (replacedCount) timings.mutants.replace = { wall_ms: Date.now() - replaceStarted, mutants: replacedCount };
+    // From here on, a replaced bug counts nowhere: the one that took its place does.
+    const all = outcomes;
+    const sample = all.filter((o) => !o.replaced);
+    if (settledCount) timings.mutants.settle = { wall_ms: Date.now() - settleStarted, mutants: settledCount };
+    // Confirming: a planted bug that looks lost (old caught, new missed) runs again on both
+    // sides, alone, every check, with the limit a retry gets. Under load a test can fail for
+    // reasons of its own (a per-test timeout), which reads as a catch on the old side and an
+    // unrelated file's bug then looks lost on a change that only adds a test. Rules:
+    // - old catches again and new misses again: a real loss (`detection-dropped`).
+    // - anything else (old misses or doesn't finish alone, or new catches or doesn't finish
+    //   alone): unresolved. Held, never passed: evidence that disagrees isn't a pass.
+    // A side settled alone above already has its run alone and isn't run again. Confirming
+    // stops at the first real loss (the verdict is then known) and after CONFIRM_MAX bugs; a
+    // loss not confirmed counts as a loss, as before.
+    const confirmSide = async (tplDir, m, label) => {
+      const bucket = label.endsWith('-old') ? timings.mutants.old : timings.mutants.new;
+      const c = copyOf(tplDir);
+      const unfinished = [];
+      try {
+        createContainer(c.dir).write(m.file, m.mutatedText);
+        for (const ob of ordered) {
+          const r = await run(bucket, { ...ob, timeout_ms: againLimit(ob) }, c.dir, { logName: `${logPrefix}-${label}-${ob.id}` });
+          if (r.passed) continue;
+          if (ranAndFailed(r)) return 'caught';
+          unfinished.push(ob.id);
+        }
+      } finally {
+        c.cleanup();
+      }
+      return unfinished.length ? 'not-measured' : 'missed';
+    };
+    const confirmStarted = Date.now();
+    let confirmedCount = 0;
+    for (let i = 0; i < outcomes.length && confirmedCount < CONFIRM_MAX; i++) {
+      const o = outcomes[i];
+      if (!(o.old === 'caught' && o.new === 'missed')) continue;
+      confirmedCount++;
+      const m = plan.picked[i];
+      const aloneOld = o.settled?.some((s) => s.side === 'old');
+      const aloneNew = o.settled?.some((s) => s.side === 'new');
+      const old = aloneOld ? 'caught' : await confirmSide(oldTpl.dir, m, `m${i}-confirm-old`);
+      const now = old !== 'caught' || aloneNew ? null : await confirmSide(newTpl.dir, m, `m${i}-confirm-new`);
+      o.confirmed = { old, ...(now ? { new: now } : {}) };
+      if (old === 'caught' && (aloneNew || now === 'missed')) break;
+      o.unresolved = true;
+    }
+    if (confirmedCount) timings.mutants.confirm = { wall_ms: Date.now() - confirmStarted, mutants: confirmedCount };
+    const unresolved = sample.filter((o) => o.unresolved);
+    const baseKilled = sample.filter((o) => o.old === 'caught').length;
+    const lost = sample.filter((o) => o.old === 'caught' && o.new === 'missed' && !o.unresolved);
+    const oldUnmeasured = sample.filter((o) => o.old === 'not-measured' && o.new !== 'caught');
+    const newUnmeasured = sample.filter((o) => o.old === 'caught' && o.new === 'not-measured');
+    const newOnly = sample.filter((o) => o.old === 'not-measured' && o.new === 'caught');
     const unmeasured = [...oldUnmeasured, ...newUnmeasured];
     const brief = ({ file, line, operator, before, after }) => ({ file, line, operator, before, after });
     Object.assign(result.detection, {
-      sampled: outcomes.length,
+      sampled: sample.length,
       old_caught: baseKilled,
-      new_caught: outcomes.filter((o) => o.new === 'caught').length,
+      new_caught: sample.filter((o) => o.old === 'caught' && o.new === 'caught').length,
       lost: lost.map(brief),
+      // Only when used, so results where every run finished are unchanged.
+      ...(newOnly.length ? { new_caught_old_unmeasured: newOnly.length } : {}),
+      ...(settledCount ? { settled: settledCount } : {}),
+      ...(confirmedCount ? { confirmed: confirmedCount } : {}),
+      ...(unresolved.length ? { unresolved: unresolved.map((o) => ({ ...brief(o), confirmed: o.confirmed })) } : {}),
       // Only when some run didn't finish, so other results are unchanged.
       ...(unmeasured.length ? {
         old_not_measured: oldUnmeasured.length,
         new_not_measured: newUnmeasured.length,
         not_measured: unmeasured.map((o) => ({ ...brief(o), side: o.not_measured.side, checks: o.not_measured.checks })),
       } : {}),
-      mutants: outcomes,
+      ...(replacedCount ? { replaced: all.filter((o) => o.replaced).map((o) => ({ ...brief(o), checks: o.not_measured?.checks || [] })) } : {}),
+      mutants: all,
     });
     const example = (o) => {
       const c = o.not_measured.checks[0];
       return `${o.file}:${o.line} \`${o.before}\` → \`${o.after}\`: "${checks.find((x) => x.id === c.check)?.run || c.check}" ${c.reason}`;
     };
-    // The verdict, when some mutant couldn't be measured (its run didn't finish, and neither
-    // did the retry with up to RETRY_FACTOR times the limit):
+    const tried = (o) => `a retry with a longer time limit${o.settled?.length ? ' and again with nothing else running' : ''}`;
+    // The verdict, when some mutant couldn't be measured (its run didn't finish, neither did
+    // the retry with up to RETRY_FACTOR times the limit, nor settling it alone):
     // - A pass must rest on evidence for every sampled mutant: each one the old tests catch,
     //   the new tests catch too. A mutant the old tests didn't finish on may be one they catch
     //   by hanging (a real infinite loop the mutant causes) or one the machine was too loaded
@@ -559,22 +942,33 @@ export async function runGuardCheck({
     //   other side. Either way the result is `inconclusive` (a person decides), never `passed`.
     //   Treating an old-side hang as "not caught" and passing would let a change delete the
     //   only test that hangs on a mutant; treating it as caught would let load raise the bar.
-    // - An old-side mutant that didn't finish isn't run on the new side: the verdict is already
-    //   not `passed`, and its old outcome is unknown either way.
+    // - A mutant the old tests didn't finish on but the new tests catch is no gap: whatever the
+    //   old tests did, the new tests still catch it (`new_caught_old_unmeasured`).
+    // - Settling only removes doubt the machine caused: a run that finishes when alone counts
+    //   as that side's result; one that still doesn't stays in doubt, as before. A real hang
+    //   hangs alone too, so deleting the only test that hangs on a mutant still can't pass.
     // - A mutant the new tests measurably miss is a drop on its own, so `detection-dropped`
     //   takes precedence: it is the stronger finding and both block.
     // - If no measured mutant is caught by the old tests, a drop can't be measured at all:
     //   inconclusive, as for any such sample.
+    const unsettled = () => {
+      const o = unresolved[0];
+      const how = o.confirmed.old !== 'caught'
+        ? `the old tests caught it once but, run again alone, ${o.confirmed.old === 'missed' ? 'missed it' : "didn't finish"}`
+        : `the new tests missed it once but, run again alone, ${o.confirmed.new === 'caught' ? 'caught it' : "didn't finish"}`;
+      return `${unresolved.length} sampled mutant${unresolved.length > 1 ? 's' : ''} gave different results when run again (e.g. ${o.file}:${o.line} \`${o.before}\` → \`${o.after}\`: ${how}), so it can't be told whether detection dropped`;
+    };
     const gaps = () => [
-      oldUnmeasured.length ? `the old tests didn't finish on ${oldUnmeasured.length} of the ${outcomes.length} sampled mutants, even on a retry with up to ${RETRY_FACTOR}× the time limit (e.g. ${example(oldUnmeasured[0])}): they may hang on it (a real infinite loop) or the machine may be overloaded, so it can't be told whether the new tests still catch it` : '',
-      newUnmeasured.length ? `the new tests didn't finish on ${newUnmeasured.length} of the ${baseKilled} mutants the old tests caught, even on a retry with up to ${RETRY_FACTOR}× the time limit (e.g. ${example(newUnmeasured[0])}), so it can't be told whether detection dropped` : '',
+      unresolved.length ? unsettled() : '',
+      oldUnmeasured.length ? `the old tests didn't finish on ${oldUnmeasured.length} of the ${sample.length} sampled mutants, even on ${tried(oldUnmeasured[0])} (e.g. ${example(oldUnmeasured[0])}): they may hang on it (a real infinite loop) or the machine may be overloaded, so it can't be told whether the new tests still catch it` : '',
+      newUnmeasured.length ? `the new tests didn't finish on ${newUnmeasured.length} of the ${baseKilled} mutants the old tests caught, even on ${tried(newUnmeasured[0])} (e.g. ${example(newUnmeasured[0])}), so it can't be told whether detection dropped` : '',
     ].filter(Boolean).join('; ');
     if (baseKilled === 0) {
       result.detection.result = 'inconclusive';
-      if (oldUnmeasured.length === outcomes.length) {
-        return finishUnfinished(`none of the ${outcomes.length} sampled mutants could be measured on the old tests (e.g. ${example(oldUnmeasured[0])}, also on a retry with up to ${RETRY_FACTOR}× the time limit), so a drop in detection can't be measured: a person must decide`);
+      if (oldUnmeasured.length === sample.length) {
+        return finishUnfinished(`none of the ${sample.length} sampled mutants could be measured on the old tests (e.g. ${example(oldUnmeasured[0])}, also on ${tried(oldUnmeasured[0])}), so a drop in detection can't be measured: a person must decide`);
       }
-      const measured = outcomes.length - oldUnmeasured.length;
+      const measured = sample.length - oldUnmeasured.length;
       return finish('inconclusive', `the old tests caught none of ${measured} sampled mutants${oldUnmeasured.length ? ` that could be measured (${oldUnmeasured.length} more couldn't be: e.g. ${example(oldUnmeasured[0])}, also on a retry)` : ''}, so a drop in detection can't be measured`);
     }
     if (lost.length) {
@@ -582,12 +976,14 @@ export async function runGuardCheck({
       const ex = lost[0];
       return finish('detection-dropped', `the new tests miss ${lost.length} of ${baseKilled} mutants the old tests caught (e.g. ${ex.file}:${ex.line} \`${ex.before}\` → \`${ex.after}\`)${unmeasured.length ? `; also, ${gaps()}` : ''}`);
     }
-    if (unmeasured.length) {
+    if (unmeasured.length || unresolved.length) {
+      // Unresolved: held like a run that didn't finish (not cached, and a test approval doesn't
+      // cover it). Proving again adds evidence; nothing here can turn it into a pass.
       result.detection.result = 'inconclusive';
       return finishUnfinished(`${gaps()}: a person must decide, or prove again with --force once the checks can finish`);
     }
     result.detection.result = 'kept';
-    return finish('passed', `the old tests pass on the new code, and the new tests catch all ${baseKilled} of the ${outcomes.length} sampled mutants the old tests caught (seed ${seed})`);
+    return finish('passed', `the old tests pass on the new code, and the new tests catch all ${baseKilled} of the ${sample.length} sampled mutants the old tests caught${replacedCount ? ` (${replacedCount} more could be measured on neither side, even alone, and were replaced by the next ones)` : ''} (seed ${seed})`);
   } finally {
     oldTpl?.cleanup();
     newTpl.cleanup();
@@ -605,9 +1001,14 @@ export async function allSettled(promises) {
   return settled.map((x) => x.value);
 }
 
-/** How many checks run at once by default: one core is left for the rest of the machine. */
+/**
+ * How many checks a guard runs at once by default: at most 2. Test suites use several cores
+ * each; four at once slowed each other several times over (a 27 s suite took minutes), which
+ * cost more than it saved and turned into timeouts. One core is left for the rest of the machine.
+ */
+export const MAX_DEFAULT_JOBS = 2;
 export function defaultJobs() {
-  return Math.min(4, Math.max(1, os.cpus().length - 1));
+  return Math.min(MAX_DEFAULT_JOBS, Math.max(1, os.cpus().length - 1));
 }
 
 /** A counting semaphore: at most `n` holders at once, waiters served in order. */
@@ -665,30 +1066,50 @@ function failedList(runs, checks) {
  */
 export function restoreOldTests(root, base, changes, dir) {
   const restored = [];
+  const copy = createContainer(dir);
+  // A file written back must keep its executable bit: the check may run it (./run-tests.sh),
+  // and a script that can't start ends in exit 126, which says nothing about the change.
+  let modes = null;
+  const modeAtBase = (rel) => {
+    modes ||= new Map(g.treeEntries(root, base).map((e) => [e.path, e.mode]));
+    return modes.get(rel);
+  };
+  // The change may have put a link (or a file) where the base had a folder: the copy gets the
+  // base's layout back, so the old tests run from where they were.
   const put = (rel) => {
     const data = g.showFileBuffer(root, base, rel);
-    const full = path.join(dir, rel);
     if (data === null) return;
-    fs.mkdirSync(path.dirname(full), { recursive: true });
-    fs.rmSync(full, { force: true });
-    fs.writeFileSync(full, data);
+    copy.makeRealParents(rel);
+    copy.remove(rel, { folder: true });
+    const mode = modeAtBase(rel);
+    if (mode === '120000') copy.link(rel, data.toString('utf8'));
+    else copy.write(rel, data, mode === '100755' ? { mode: 0o755 } : {});
     restored.push(rel);
   };
   const drop = (rel) => {
-    fs.rmSync(path.join(dir, rel), { force: true });
+    copy.remove(rel);
     restored.push(`-${rel}`);
+  };
+  // A settings file the change made a link (or put under one) isn't read: null.
+  const plainText = (rel) => {
+    try {
+      return copy.readPlain(rel)?.toString('utf8') ?? null;
+    } catch (err) {
+      if (err instanceof UnsafePathError) return null;
+      throw err;
+    }
   };
   for (const c of changes) {
     // package.json, pyproject.toml, setup.cfg: only the test settings go back, so other
-    // changes in the same file (dependencies, build settings) stay.
+    // changes in the same file (dependencies, build settings) stay. One that isn't a plain
+    // file any more goes back whole.
     if (c.kind === 'package-scripts' || c.kind === 'config-section') {
-      const full = path.join(dir, c.path);
       const before = g.showFile(root, base, c.oldPath || c.path);
-      const now = fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : null;
+      const now = plainText(c.path);
       const merged = now === null ? null : restoreTestSettings(c.path, before, now);
       if (merged === null) put(c.oldPath || c.path);
       else {
-        fs.writeFileSync(full, merged);
+        copy.write(c.path, merged);
         restored.push(`${c.path} (test settings)`);
       }
       continue;
@@ -707,61 +1128,281 @@ function treeFiles(root, rev) {
   return g.indexEntries(root).filter((e) => e.stage === 0 && e.mode.startsWith('100')).map((e) => e.path);
 }
 
-const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]/gm;
-const PY_IMPORT_RE = /^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))/gm;
-const JS_EXT = ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '/index.js', '/index.ts'];
+// ---------------------------------------------------------------- test → code links
+// Which source files a test file exercises, so their bugs are planted first. Shared: four
+// ways a test reaches code, resolved against the repo's files the same way for every language.
+//   1. A relative path (JS/TS imports, Ruby require_relative, PHP require).
+//   2. A module or class name (Python, Go, Rust, Java/Kotlin, C#, PHP, Ruby require): its
+//      parts become a path, matched as a path suffix, so src/, lib/ and src/main/java/ roots
+//      need no configuration.
+//   3. The same package without an import (Go tests, Java/Kotlin tests in the same package).
+//   4. The naming convention: test_calc.py, calc_test.go, calc.test.ts, calc_spec.rb,
+//      CalcTest.java, CalcTests.cs → calc.* / Calc.* in the same language.
+// Only the import syntax is per language (IMPORTS below).
 
-/** Source files a test file imports (relative JS/TS imports, Python module paths). */
+const JS_FAMILY = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
+const C_FAMILY = ['.c', '.cc', '.cpp', '.h'];
+const familyOf = (ext) => (JS_FAMILY.includes(ext) ? JS_FAMILY : C_FAMILY.includes(ext) ? C_FAMILY : [ext]);
+
+const IMPORT_RE = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|^\s*import\s+)['"]([^'"]+)['"]/gm;
+
+/**
+ * Per language: what a test file names. Each returns specs:
+ * { rel: './x' } a path relative to the test, { mod: ['a', 'b'] } a module/class name,
+ * { pkg: ['a', 'b'] } a package (directory) whose files all count. `loose`: the name's
+ * leading parts may not be folders (C# namespaces, PHP's PSR-4 prefixes), so they may drop.
+ */
+const IMPORTS = {
+  js: (t) => [...t.matchAll(IMPORT_RE)].map((m) => m[1]).filter((s) => s.startsWith('.')).map((rel) => ({ rel })),
+  py: (t) => {
+    const out = [];
+    // `from a import b, c` or a parenthesised list over several lines.
+    // The module name is words joined by single dots, so a line of dots alone can't backtrack
+    // quadratically (`([\w.]*)` after `(\.*)` took seconds on a test line of 40,000 dots).
+    for (const m of t.matchAll(/^[ \t]*from[ \t]+(\.*)((?:\w+(?:\.\w+)*)?)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\n#]*))/gm)) {
+      const [, dots, mod, inParens, onLine] = m;
+      const names = (inParens ?? onLine).replace(/#[^\n]*/g, '');
+      const base = mod ? mod.split('.') : [];
+      const spec = (parts) => (dots ? { rel: `${dots.length === 1 ? '.' : '../'.repeat(dots.length - 1).slice(0, -1)}/${parts.join('/')}` } : { mod: parts });
+      if (base.length) out.push(spec(base));
+      for (const nm of names.split(/[,\n]/).map((x) => x.trim().split(/\s+/)[0]).filter((x) => /^\w+$/.test(x))) out.push(spec([...base, nm]));
+    }
+    for (const m of t.matchAll(/^[ \t]*import[ \t]+([\w., \t]+)/gm)) {
+      for (const one of m[1].split(',')) {
+        const mod = one.trim().split(/\s+/)[0];
+        if (/^[\w.]+$/.test(mod)) out.push({ mod: mod.split('.') });
+      }
+    }
+    return out;
+  },
+  go: (t) => {
+    const out = [];
+    for (const m of t.matchAll(/^\s*import\s*(?:\(([^)]*)\)|(?:[\w.]+\s+)?"([^"]+)")/gm)) {
+      const block = m[1] ? [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]) : [m[2]];
+      for (const p of block) out.push({ pkg: p.split('/') });
+    }
+    return out;
+  },
+  rs: (t) => {
+    const out = [];
+    for (const m of t.matchAll(/^\s*(?:pub\s+)?use\s+([\w:]+)(?:::\{([^}]*)\})?/gm)) {
+      const parts = m[1].split('::').filter(Boolean);
+      if (['std', 'core', 'alloc', 'super', 'self'].includes(parts[0])) continue;
+      const inner = parts.slice(1); // past the crate name (or `crate`)
+      for (let k = inner.length; k >= 0; k--) out.push({ mod: k ? inner.slice(0, k) : ['lib'], root: 'src' });
+      for (const nm of (m[2] || '').split(',').map((x) => x.trim().split(/\s|:/)[0]).filter(Boolean)) out.push({ mod: [...inner, nm], root: 'src' });
+    }
+    return out;
+  },
+  java: (t) => {
+    const out = [];
+    for (const m of t.matchAll(/^\s*import\s+(?:static\s+)?([\w.]+)(?:\.\*)?\s*;?/gm)) {
+      const parts = m[1].split('.');
+      out.push({ mod: parts });
+      if (parts.length > 1) out.push({ mod: parts.slice(0, -1) }); // a static member's class
+    }
+    const pkg = t.match(/^\s*package\s+([\w.]+)/m);
+    if (pkg) out.push({ pkg: pkg[1].split('.') });
+    return out;
+  },
+  cs: (t) => [...t.matchAll(/^\s*(?:global\s+)?using\s+(?:static\s+)?([\w.]+)\s*;/gm)].flatMap((m) => [{ pkg: m[1].split('.') }, { mod: m[1].split('.'), loose: true }]),
+  php: (t) => [
+    ...[...t.matchAll(/^\s*use\s+([\w\\]+)/gm)].map((m) => ({ mod: m[1].split('\\').filter(Boolean), loose: true })),
+    ...[...t.matchAll(/\b(?:require|include)(?:_once)?\s*\(?\s*(?:__DIR__\s*\.\s*)?['"]([^'"]+)['"]/g)].map((m) => ({ rel: m[1].startsWith('.') ? m[1] : `./${m[1].replace(/^\//, '')}` })),
+  ],
+  rb: (t) => [
+    ...[...t.matchAll(/^\s*require_relative\s*\(?\s*['"]([^'"]+)['"]/gm)].map((m) => ({ rel: m[1].startsWith('.') ? m[1] : `./${m[1]}` })),
+    ...[...t.matchAll(/^\s*require\s*\(?\s*['"]([^'"]+)['"]/gm)].map((m) => ({ mod: m[1].split('/') })),
+  ],
+};
+IMPORTS.kt = IMPORTS.java;
+const IMPORT_LANG = { ...Object.fromEntries(JS_FAMILY.map((e) => [e, 'js'])), '.py': 'py', '.go': 'go', '.rs': 'rs', '.java': 'java', '.kt': 'kt', '.cs': 'cs', '.php': 'php', '.rb': 'rb' };
+
+// Test-name affixes, stripped to get the name of the code under test.
+const TEST_NAME = [/^test_(.+)$/, /^(.+)_test$/, /^(.+)_spec$/, /^(.+)\.(?:test|spec)$/, /^(.+?)(?:Tests?|Spec|IT)$/, /^Test(.+)$/];
+const NOT_A_SUBJECT = new Set(['index', 'mod', 'lib', 'main', '__init__', 'conftest', 'helper', 'helpers', 'util', 'utils', 'setup', 'spec_helper', 'test_helper']);
+
+const indexCache = new WeakMap();
+/** Files by base name and by directory, built once per set of known files. */
+function fileIndex(known) {
+  let ix = indexCache.get(known);
+  if (ix) return ix;
+  ix = { byBase: new Map(), byDir: new Map() };
+  for (const p of known) {
+    const base = path.posix.basename(p);
+    const dir = path.posix.dirname(p);
+    if (!ix.byBase.has(base)) ix.byBase.set(base, []);
+    ix.byBase.get(base).push(p);
+    if (!ix.byDir.has(dir)) ix.byDir.set(dir, []);
+    ix.byDir.get(dir).push(p);
+  }
+  indexCache.set(known, ix);
+  return ix;
+}
+const endsWithPath = (p, suffix) => p === suffix || p.endsWith(`/${suffix}`);
+
+/**
+ * Of several files that answer one name, the ones nearest the test: most folders in common
+ * at the start of the path and just above the file (src/test/java/a ~ src/main/java/a), then
+ * the shortest path (lib/calc.rb before vendor/x/calc.rb).
+ */
+function nearest(testPath, files) {
+  if (files.length < 2) return files;
+  const td = path.posix.dirname(testPath).split('/');
+  const score = (p) => {
+    const d = path.posix.dirname(p).split('/');
+    let head = 0;
+    while (head < d.length && head < td.length && d[head] === td[head] && d[head] !== '.') head++;
+    let tail = 0;
+    while (tail < d.length - head && tail < td.length - head && d[d.length - 1 - tail] === td[td.length - 1 - tail] && d[d.length - 1 - tail] !== '.') tail++;
+    return [head + tail, -d.length];
+  };
+  const scored = files.map((p) => [p, score(p)]);
+  const best = scored.reduce((a, [, s]) => (s[0] > a[0] || (s[0] === a[0] && s[1] > a[1]) ? s : a), [-1, -Infinity]);
+  return scored.filter(([, s]) => s[0] === best[0] && s[1] === best[1]).map(([p]) => p);
+}
+
+/** Source files a test file exercises: imports, same package, naming convention. */
 export function importedFiles(testPath, text, known) {
   const out = new Set();
+  const t = String(text || '');
+  const ext = path.posix.extname(testPath);
+  const lang = IMPORT_LANG[ext];
+  const family = familyOf(ext);
+  const ix = fileIndex(known);
   const dir = path.posix.dirname(testPath);
-  for (const m of String(text || '').matchAll(IMPORT_RE)) {
-    const spec = m[1];
-    if (!spec.startsWith('.')) continue;
-    const baseRel = path.posix.normalize(path.posix.join(dir, spec));
-    for (const ext of JS_EXT) {
-      const cand = baseRel + ext;
-      if (known.has(cand)) {
-        out.add(cand);
+  const add = (p) => {
+    if (p !== testPath && known.has(p)) out.add(p);
+  };
+  // A path without its extension (or with a JS one standing for a TS file): every file it may be.
+  const candidates = (rel) => {
+    const stem = rel.replace(/\.(?:js|mjs|cjs|jsx)$/, '');
+    const exts = family.length > 1 ? family : [ext];
+    const index = lang === 'py' ? ['__init__'] : lang === 'rs' ? ['mod'] : lang === 'js' ? ['index'] : [];
+    return [rel, ...exts.map((e) => stem + e), ...index.flatMap((nm) => exts.map((e) => `${stem}/${nm}${e}`))];
+  };
+  const specs = lang ? IMPORTS[lang](t) : [];
+  for (const s of specs) {
+    if (s.rel) {
+      const rel = path.posix.normalize(path.posix.join(dir, s.rel));
+      for (const c of candidates(rel)) add(c);
+    } else if (s.mod) {
+      const tries = s.loose ? s.mod.map((_, k) => s.mod.slice(k)) : [s.mod];
+      for (const parts of tries) {
+        const hits = [];
+        for (const c of candidates(parts.join('/'))) {
+          for (const p of ix.byBase.get(path.posix.basename(c)) || []) {
+            if (endsWithPath(p, c) && (!s.root || p.startsWith(`${s.root}/`) || p.includes(`/${s.root}/`))) hits.push(p);
+          }
+        }
+        if (!hits.length) continue;
+        for (const p of nearest(testPath, hits)) add(p);
+        break;
+      }
+    } else if (s.pkg) {
+      // The package's directory, matched by its longest tail that exists (Go module paths
+      // and C# namespaces carry a prefix the folders don't).
+      for (let k = 0; k < s.pkg.length; k++) {
+        const tail = s.pkg.slice(k).join('/');
+        const dirs = [...ix.byDir.keys()].filter((d) => endsWithPath(d, tail));
+        if (!dirs.length) continue;
+        for (const d of dirs) for (const p of ix.byDir.get(d)) if (family.includes(path.posix.extname(p)) && !p.endsWith('_test.go')) add(p);
         break;
       }
     }
   }
-  if (testPath.endsWith('.py')) {
-    for (const m of String(text).matchAll(PY_IMPORT_RE)) {
-      const mod = (m[1] || m[2]).replace(/\./g, '/');
-      for (const cand of [`${mod}.py`, `${mod}/__init__.py`, `src/${mod}.py`, path.posix.join(dir, `${mod}.py`)]) {
-        if (known.has(cand)) out.add(cand);
-      }
+  // Go: a _test.go file is in the package it tests, with no import.
+  if (ext === '.go') for (const p of ix.byDir.get(dir) || []) if (p.endsWith('.go') && !p.endsWith('_test.go')) add(p);
+  // The naming convention. A test file with no test affix that sits in a test folder
+  // (Rust's tests/calc.rs) is named after its subject as it is.
+  const name = path.posix.basename(testPath, ext);
+  const inTestDir = /(?:^|\/)(?:tests?|spec|__tests__)\//.test(testPath);
+  const m = TEST_NAME.map((re) => name.match(re)).find(Boolean);
+  const subject = m ? m[1] : inTestDir ? name : null;
+  if (subject && !NOT_A_SUBJECT.has(subject)) {
+    const hits = [];
+    for (const nm of new Set([subject, subject.replace(/^./, (c) => c.toLowerCase())])) {
+      for (const e of family) for (const p of ix.byBase.get(nm + e) || []) if (p !== testPath) hits.push(p);
     }
+    for (const p of nearest(testPath, hits)) add(p);
   }
   return out;
 }
 
 /**
- * The seeded sample, both sides use it. Sites on lines this change touched in guarded
- * source, and in files the changed tests import, come first; the rest tops up the budget.
+ * `loaded`, plus the files those re-export, followed through (an index file that passes other
+ * files on). JS: `export … from './x.js'` lines. Python: what an `__init__.py` imports. Each
+ * file is read as it was at the base and as it is now. Bounded: at most 200 files.
  */
-export function mutationPlan({ root, base, rev, dir, changes, sourceGlobs, exclude, guardGlobs, mutants, seed }) {
-  const all = treeFiles(root, rev).filter((p) => !g.isProofPath(p));
-  const known = new Set(all);
-  const notSource = [...exclude, ...(guardGlobs.test || []), ...(guardGlobs.runner || [])];
-  const files = all
-    .filter((p) => SOURCE_EXT.has(path.extname(p)))
-    .filter((p) => sourceGlobs.some((gl) => matchGlob(p, gl)))
-    .filter((p) => !notSource.some((gl) => matchGlob(p, gl)))
-    .sort();
-  const touched = g.changedLines(root, base, rev, files);
-  const imported = new Set();
-  for (const c of changes.filter((x) => x.kind === 'test')) {
-    for (const p of new Set([c.path, c.oldPath].filter(Boolean))) {
-      const local = path.join(dir, p);
-      const texts = [g.showFile(root, base, p), fs.existsSync(local) ? fs.readFileSync(local, 'utf8') : null];
-      for (const t of texts) for (const f of importedFiles(p, t, known)) imported.add(f);
+function withReexports(loaded, textAt, known) {
+  const out = new Set(loaded);
+  const queue = [...out];
+  while (queue.length && out.size < 200) {
+    const file = queue.shift();
+    const ext = path.posix.extname(file);
+    const lang = IMPORT_LANG[ext];
+    if (lang !== 'js' && !(lang === 'py' && path.posix.basename(file) === '__init__.py')) continue;
+    for (const text of textAt(file)) {
+      if (!text) continue;
+      const passed = lang === 'js' ? (text.match(REEXPORT_RE) || []).join('\n') : text;
+      if (!passed) continue;
+      for (const f of IMPORTS[lang](passed).length ? importedFiles(file, passed, known) : []) {
+        if (!out.has(f)) {
+          out.add(f);
+          queue.push(f);
+        }
+      }
     }
   }
+  return out;
+}
+const REEXPORT_RE = /^\s*export\s+(?:\*(?:\s+as\s+[\w$]+)?|(?:type\s+)?\{[^}]*\})\s*from\s*['"][^'"]+['"]/gm;
+
+/**
+ * The seeded sample, both sides use it. Bugs are planted only where this change can have
+ * weakened the tests: in guarded source the changed tests load (their old or their new version:
+ * a test that stops importing a file must still catch that file's bugs), and in guarded source
+ * the change itself touches. Lines the change touched and the loaded files come first; other
+ * lines of touched files top up the budget. A file neither loaded nor touched is left alone:
+ * a bug there says nothing about this change, and was how untouched files got cited.
+ * A file that only passes other files on (`export … from './x.js'`, a Python `__init__.py`) is
+ * followed to the files it names, so tests that load code through an index file are checked
+ * on that code.
+ * The sample is drawn from every file under the rule (`scope` "rule" instead of "change")
+ * when a changed test, as it was before the change, loaded no guarded source POCP can see
+ * (tests that run a command), or when nothing is left to plant.
+ * Otherwise adding one import of a small file would narrow the check to that file.
+ */
+export function mutationPlan({ root, base, rev, dir, changes, sourceGlobs, exclude, guardGlobs, mutants, seed }) {
+  const known = new Set(treeFiles(root, rev).filter((p) => !g.isProofPath(p)));
+  const files = guardedSourceFiles({ root, rev, sourceGlobs, exclude, guardGlobs });
+  const touched = g.changedLines(root, base, rev, files);
+  const guarded = new Set(files);
+  const imported = new Set();
+  // A changed test that, before the change, loaded no guarded source POCP can see (it runs a
+  // command, say): what it covers is unknown, so the sample can't be narrowed. Judged on the
+  // old version only: a line added by the change can't narrow its own check. A new test file
+  // has no old version; its own loads count (a limit: see SPEC §6.2).
+  let blind = false;
+  const textAt = (file) => [g.showFile(root, base, file), fs.existsSync(path.join(dir, file)) ? fs.readFileSync(path.join(dir, file), 'utf8') : null];
+  const loads = (file, text) => withReexports(importedFiles(file, text, known), textAt, known);
+  for (const c of changes.filter((x) => x.kind === 'test')) {
+    const before = new Set();
+    let old = false;
+    for (const p of new Set([c.path, c.oldPath].filter(Boolean))) {
+      const [was, now] = textAt(p);
+      if (was) {
+        old = true;
+        for (const f of loads(p, was)) before.add(f);
+      }
+      if (now) for (const f of loads(p, now)) imported.add(f);
+    }
+    for (const f of before) imported.add(f);
+    if (old && ![...before].some((f) => guarded.has(f))) blind = true;
+  }
   const focus = [];
-  const rest = [];
+  let rest = [];
+  const outside = [];
   for (const file of files) {
     let text;
     try {
@@ -769,11 +1410,14 @@ export function mutationPlan({ root, base, rev, dir, changes, sourceGlobs, exclu
     } catch {
       continue;
     }
-    for (const site of mutationSites(text)) {
+    const inScope = imported.has(file) || touched.has(file);
+    for (const site of mutationSites(text, file)) {
       const isFocus = imported.has(file) || Boolean(touched.get(file)?.has(site.line));
-      (isFocus ? focus : rest).push({ file, site, text, focus: isFocus });
+      (isFocus ? focus : inScope ? rest : outside).push({ file, site, text, focus: isFocus });
     }
   }
+  const scope = !blind && focus.length + rest.length > 0 ? 'change' : 'rule';
+  if (scope === 'rule') rest = [...rest, ...outside];
   const shuffle = (arr, rand) => {
     for (let i = arr.length - 1; i > 0; i--) {
       const j = Math.floor(rand() * (i + 1));
@@ -783,7 +1427,7 @@ export function mutationPlan({ root, base, rev, dir, changes, sourceGlobs, exclu
   };
   shuffle(focus, prng(seed));
   shuffle(rest, prng(seed + 1));
-  const picked = [...focus, ...rest].slice(0, mutants).map(({ file, site, text, focus: isFocus }) => {
+  const toMutant = ({ file, site, text, focus: isFocus }) => {
     const mutatedText = applySite(text, site);
     return {
       file,
@@ -794,8 +1438,12 @@ export function mutationPlan({ root, base, rev, dir, changes, sourceGlobs, exclu
       focus: isFocus,
       mutatedText,
     };
-  });
-  return { files, sites: focus.length + rest.length, focusSites: focus.length, picked };
+  };
+  const inOrder = [...focus, ...rest];
+  const picked = inOrder.slice(0, mutants).map(toMutant);
+  // The next ones in the same order, for bugs neither side can finish on (REPLACE_MAX).
+  const spares = inOrder.slice(mutants, mutants + REPLACE_MAX).map(toMutant);
+  return { files, scope, sites: focus.length + rest.length, focusSites: focus.length, picked, spares };
 }
 
 /** One argument for `sh -c`: safe characters as they are, anything else single-quoted. */

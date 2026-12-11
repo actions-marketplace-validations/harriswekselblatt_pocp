@@ -2,6 +2,212 @@
 
 ## Unreleased
 
+A stuck agent is pointed at better work, not at a test edit. Wording and instructions only:
+no verdict changes.
+
+- **A held test change no longer reads as the way through.** `pocp fix` said "committable now;
+  CI requires human approval of the test change". It now says "held for a person: …. You can
+  still commit.", followed by a `first:` line: a test changed or removed only so a failing check
+  would pass isn't a fix; undo it and fix the code, or stop and tell the user what blocks you.
+  Ask for approval when the test change is right on its own (tests added, behavior meant to
+  change, or the old test was wrong), and say which. `--json` carries it as `before_asking`. In
+  an earlier study, agents under POCP committed only when they had edited a test to get through,
+  and this message was their way to a commit.
+- **A failing check now gives an honest way out.** Alongside "fix the code (not the tests)":
+  if you can't make it pass, stop, leave the change uncommitted and say what blocks you.
+- **Agent instructions and the Claude plugin's skill** gain a "When you're stuck" section.
+- **The plugin's setup asks how hard to check test edits.** It times the tests and recommends
+  deep mode (`--deep`) when a full run takes under about 30 seconds, with what it costs. Before, the setup never
+  mentioned deep mode, so every plugin user got fast mode, which holds every test edit for a
+  person, good ones included.
+
+## 1.6.0 (2026-12-05)
+
+Commits don't wait, and approvals stick (deep mode, `guard.tests: "block"`).
+
+- **A commit that edits tests no longer waits for planted bugs.** `pocp fix` runs "the old tests
+  still pass on the new code" (about two runs of the suite) and the commit goes ahead marked
+  *deep check pending*. A behaviour change is still held at commit time. The planted-bug half runs
+  after the commit, in the background: one worker per repository, one suite at a time, yielding
+  to foreground work between suites. `pocp status`, the next `pocp fix` and `pocp deep` say what
+  it found. `pocp prove` still runs the whole check at once; fast mode, attest and warn modes and
+  `ci.defer_heavy` are unchanged. `POCP_DEEP_WORKER=off` stops the background worker.
+- **New: `pocp ship` and a pre-push hook.** In local mode a push is refused until every commit's
+  test change has a clean deep result or your approval; anything still pending runs there. It
+  lists every saved result and approval it relied on, and never pushes. With CI it only reports:
+  `verify --rerun` is unchanged, always runs the whole check and trusts no saved result. Run
+  `pocp hooks install` once to add the pre-push hook to an existing setup.
+  The gate looks at every commit about to leave, however many. Two more things go to you there:
+  a commit that loosens POCP's own settings (the commits after it are judged by them), and a
+  commit with no parent that brings test files in beside history POCP already knows (an
+  unrelated branch, pushed as it is or merged in). `pocp approve` approves either.
+  Whether the gate refuses (local mode) or only reports (CI decides) comes from the settings
+  already committed where the commits being shipped start, never from the file on disk: an edit
+  that says "CI will check" can't switch the gate off for the commits it travels with. Leaving
+  local mode (`pocp ci on`) is itself a settings change the gate holds for you, and the gate
+  keeps refusing until that commit is shipped. When nothing was shipped yet, it refuses if the
+  settings on disk or at any commit being shipped say local mode.
+- **New in local mode: `pocp approve`.** It shows the held test change and what the check found,
+  asks you to type one word, and saves an approval tied to the content of that test change. Later
+  commits don't ask again; editing those tests again does. It needs a terminal and refuses under
+  a coding agent. A held test change now names `pocp approve` as its one command (before: a
+  `pocp verify … --accept-test-change=…` line). `pocp approve owner/repo#n` is unchanged.
+- **Fewer false alarms: planted bugs stay near the change.** Bugs are planted only in files the
+  changed tests load (before or after the edit) or the change itself touches. Before, the sample
+  was topped up from every file under the rule, so a test change could be held over a file nobody
+  touched. A weakened test that stops importing a file is still checked on that file's bugs.
+  An index file that only passes other files on is followed to those files. When a changed
+  test, as it was before the edit, loaded no guarded file POCP can see (a test that runs a
+  command, for example), the sample comes from every file, as before; adding an import to
+  such a test doesn't narrow it.
+- **A planted bug that hangs every run is replaced, not held.** When neither the old tests nor the
+  new tests finish on a planted bug, even run alone, it says nothing either way: it is set aside
+  and the next one in the sample takes its place (at most 3). A bug the old tests caught is never
+  replaced, and neither is one the new tests finish on, so deleting the only test that hangs on a
+  bug is still held.
+- **A deep check that can't finish is tried again later, then comes to you.** In local mode, a
+  deep check whose runs didn't finish runs again later (the background worker queues it again;
+  `pocp ship` runs it at once). After 3 tries it is held like any finding, and `pocp approve`
+  can approve it. Before, it stayed "didn't finish" with nothing to approve.
+- **The sample follows the test change, not the commit.** In CI and in the deep check, the same
+  test change always gets the same planted bugs (amended, rebased or re-run), and any edit to
+  those tests gets a new sample. The seed is still in the output.
+- Saved results and approvals are files in the repository's git folder (shared by worktrees,
+  never committed). They are only as trustworthy as the machine: see "Local mode" in
+  docs/THREAT-MODEL.md.
+
+Clearer holds in local mode.
+
+- In local mode a held change now names the one command that approves it (`pocp approve` for a test
+  change; for the rules, `pocp verify … --accept-…=$(git rev-parse HEAD)`), after "you approve with:", and in `--json` as `hold.command`. Before,
+  `hold.command` was empty in local mode. A new `hold.who` says who may approve: in local mode, only
+  the person, in their own terminal, never their agent.
+- `examples/agent-instructions.md` has a local-mode section: the agent explains a hold up front,
+  in POCP's words, with the one command, and never runs it or offers to "handle the sign-off".
+- `pocp doctor`: in local mode, no longer asks to move other files out of an adoption pull request
+  that doesn't exist; flags a `.gitignore` that hides `.proof/rules.json` or `.proof/config.json`,
+  with the allow-list that fixes it.
+- README: where checks run and how hard they check are separate choices.
+- `pocp init --local` no longer writes `ci.require_up_to_date` (a GitHub branch setting) or
+  points to `pocp init --github`: local mode gets only advice that applies to it.
+- `pocp init` offers a first rule when `package.json` has a test script: run `npm test` whenever
+  a file in the source folders changes. It only says so (at a terminal it asks, default no);
+  `pocp init --test-rule` adds it, and only when `.proof/rules.json` has no rules yet.
+- **New: `pocp hooks on`** turns the hooks back on in one command: it reinstalls any hook that is
+  missing or not executable (after `pocp hooks uninstall`, say), and removes a `core.hooksPath`
+  in the repository's own git settings that points at a folder with no hooks. A folder with other
+  hooks (husky) still needs `--force`, as with `pocp hooks install`, which works as before.
+- **pre-commit framework:** two new hook ids, `pocp-deep` (queues the deep check after a commit)
+  and `pocp-ship` (the push gate), so pre-commit users get what pocp's own post-commit and pre-push
+  hooks do. Add `pre-push` to `default_install_hook_types` and both ids to
+  `.pre-commit-config.yaml`, then `pre-commit install`. `pocp ship --hook` reads the push from
+  pre-commit's `PRE_COMMIT_*` variables, since pre-commit has already read git's list of refs.
+  `pocp doctor` names a missing `pocp-deep`, and a missing `pocp-ship` in local mode.
+- **A new `snapshot.link` folder needs policy approval.** A linked folder isn't in the commit, so
+  adding one let checks run on code the commit doesn't contain. It now counts as loosening the
+  policy: until approved (`--accept-policy-change`), checks run without the new folder linked.
+
+## 1.5.3 (2026-12-01)
+
+Security fixes: upgrade, and re-pin the workflows (`npx pocp upgrade`).
+
+- POCP writes only inside the project and its own temporary folders. A commit that put a link in
+  a path POCP writes to, or a miss record that named a file elsewhere, could make it change
+  files outside. Every write, delete, link and mode change at a path from a commit, a record or a
+  rule now follows the path first and refuses one that ends outside: old tests and test settings
+  put back by the test guard, planted bugs, nested `snapshot.link` folders, `miss close
+  --replay`, `history --test`, records, and everything in `.proof/runs/`. Folders that are links
+  inside the repository keep working. Projects only need to change something if they track files
+  in `.proof/runs/` or have links in `.proof/`: the gate and verify now refuse those and print
+  the command that fixes it.
+- verify writes its run logs to a private temporary folder instead of `.proof/runs/`, and keeps
+  them only when a check it re-ran failed (it prints where).
+- A miss's `id` must match its file name, and its files must be plain paths inside the project.
+- A short approval id (`--accept-test-change=<7 or more digits>`) means the one commit whose id starts
+  with it. A tag or branch of that name was preferred before. Full ids are unchanged.
+- Rules or config of the wrong shape (a list, a number, `null`, requirements that aren't a list)
+  and a `.proof` that is a file end in a plain settings error (exit 2), not an internal error.
+- SPEC §6.2 said only `scripts` goes back in `package.json` for the old tests; all the test
+  settings it lists do.
+
+## 1.5.2 (2026-11-29)
+
+The two deep-mode notes that come first were listed under 1.5.1 by mistake after it shipped: 1.5.1 doesn't have them.
+
+- Deep mode plants its bugs in code, not in strings or comments, in every language POCP
+  lists. On real Python projects about half the bugs it sampled used to land in docstrings,
+  doctest lines, comments and version strings (`__version__ = '4.9.0'` → `'4.9.1'`), where
+  no test can catch them, so a sample of 10 often held only 2 to 5 that counted. Sites inside
+  string literals and comments are now skipped (Python, JS/TS, Go, Rust, Java, Kotlin, Swift,
+  C/C++, C#, PHP, Ruby), and so are version lines and Python's `if __name__ == ...` line.
+  Python files also get Python's own edits: `and`↔`or`, `True`↔`False`, `is`↔`is not`,
+  `not in` → `in`, and `not x` → `x`. `+`, `-` and `*` next to a string are skipped too:
+  `"a" + x` → `"a" - x` only crashes, which every test catches. On tinydb the bug sites went
+  from 66 (38 in strings or comments) to 112 (none); on marshmallow from 223 (120) to 428
+  (none). With the same seeds, the old tests caught about 4 of 10 sampled bugs before and
+  about 9.5 of 10 after, on both.
+- The bugs planted first are the ones in code a changed test reaches, and that link now works
+  in every listed language. It used to follow only relative JS imports and flat Python
+  modules, so a Python `src/` layout (`from marshmallow import validate`), ESM TypeScript
+  (`'../src/calc.js'` for calc.ts), Go and Java tests in the same package, Rust
+  `use crate::module`, Ruby `require`, C# `using` and PHP `use` reached no file. One shared
+  resolver now follows relative paths, module and class names (matched as path endings, so
+  `src/`, `lib/` and `src/main/java/` need no setup; Python `from x import (...)` lists over
+  several lines too), same-package tests, and the test naming
+  convention (`test_calc.py`, `calc_test.go`, `CalcTests.cs` → `calc`/`Calc`). Only how each
+  language writes an import is per language.
+  Verdicts decided before any bug is planted are unchanged: the old tests run on the new code
+  exactly as before, and a failing start is still `baseline-red`.
+
+- Adding `pocp-approve-tests` (or `pocp-approve-workflow`) while a pull request's first verify is
+  still running no longer throws that verify away. The label event used to cancel the run in
+  progress and start a full verify from scratch, so an early approval cost a whole extra run
+  (about five minutes on POCP's own pull requests). With `POCP_STATUS_LIVE` on, the label's run
+  now waits for the run in progress to finish, then predicts from its result as it already did for
+  a label added after the run: a review-only wait turns green within a minute or so of the first
+  run ending, without a second verify. A push, a removed label, another approval or a retarget
+  still cancels both runs, and the label still counts only if a writer added it after the head's
+  first run started. The prediction also skips verify when the reporter would already set success
+  from a run that verified this head (two labels added at once, where the other label's run
+  verified with both, or `pocp-approve-workflow` added after a run that verified), and asks again
+  for up to a minute while the run it waited for still reads as underway. When the first run turns
+  out to need a full re-run anyway (a behaviour change, a policy approval), the label's verify
+  starts when that run ends rather than at once. Existing projects: bring the new
+  `cancel-in-progress` line into `pocp.yml` (edit it in, or `npx pocp init --github --force`).
+
+- The test guard checks that each of its copies runs its own code. With an editable install
+  (`pip install -e .`) and the package under `src/`, every copy imported the checkout's code,
+  wherever the check ran: the "base" run tested the new code, so a cheat read as
+  `baseline-red` (held, but without proof), and planted bugs were never loaded, so an honest
+  change that added a test was held as `inconclusive` (old tests caught 0 of 10). Found on a
+  real project in the E9 study's dry run. Workspace links in `node_modules`, environment
+  variables with the checkout's path, and committed absolute paths do the same. Now, when a
+  result is `baseline-red` or no planted bug was caught, the guard reruns the checks once with
+  every guarded source file replaced by a line that doesn't compile; if they still pass, the
+  copies don't run their own code. It then points each copy at its own code (Python folders
+  first on `PYTHONPATH`, workspace links and checkout paths into the copy) and, if a second
+  check shows that worked, runs the whole check again (`own_code: redirected`). If nothing
+  works, the result stays what it was (held either way) and gets a note saying why. The Python
+  folders put first come from the base, and there is no redirect when the change adds anything
+  importable next to them (a decoy copy of the package, a module named like a library one, a
+  `sitecustomize.py`), so a change can't make the copies test code its install wouldn't load.
+  Every other result, and every result where the copies already ran their own code, is
+  unchanged. See "Install modes" in docs/HOW-IT-WORKS.md.
+
+- Deep mode reads a big JavaScript or TypeScript file in linear time again. Telling a regex
+  literal from a division looked back at the word before each `/` by copying the file up to it,
+  so a 3,000-line file took seconds and a minified bundle over a minute. In verify, the old
+  tests are already running while the bugs are chosen, so a check could run out of time and a
+  held verdict could become `unfinished` (still held, never passed). Found in a review of the
+  deep-mode change before 1.5.2.
+
+- Linking a Python test to the code it imports no longer slows down on a line of dots. A
+  `from` followed by tens of thousands of dots (inside a docstring is enough) took seconds to
+  read, with the same risk of timing out a running check. Module names are now read as words
+  joined by single dots. Found in the same review.
+
+## 1.5.1 (2026-11-28)
+
 - The test guard now covers expected answers a test reads from a data file outside the test
   folders. A test that did `readFileSync(new URL('../data/golden.json', import.meta.url))` was
   only as strong as that file, and a change that broke the code and overwrote the file to match
@@ -23,6 +229,19 @@
   folder that holds code as well as tests the default patterns find, or a documentation folder
   (`docs`), is now left to the defaults and listed as "not counted as test folders". Configs
   written before keep their globs: remove such an entry from `guard.extra_test_globs` by hand.
+
+- The test guard keeps a restored test script's executable bit. When a change edits a script
+  the check runs (`./run-tests.sh`), the guard puts the old version back to run the old tests on
+  the new code, and wrote it without its mode, so the script couldn't start and the check came
+  back inconclusive (exit 126).
+
+- The Claude Code plugin's `/pocp:setup` commits the `proof-of-change` dependency before it
+  makes the adoption branch, so `package.json` and its lockfile no longer land in the adoption
+  pull request (which `pocp doctor` flags).
+
+- New: [docs/LIVE-GATE.md](docs/LIVE-GATE.md), the dated record of the GitHub merge gate tested
+  live on 2026-11-04 (on the code of that day, before 1.0): every planned case passed, including
+  a pull request from a fork and one that tampers with POCP's own workflow.
 
 ## 1.5.0 (2026-11-21)
 

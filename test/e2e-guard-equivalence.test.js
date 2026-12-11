@@ -89,7 +89,13 @@ function normalize(x) {
   if (Array.isArray(x)) return x.map(normalize);
   if (x && typeof x === 'object') {
     const out = {};
-    for (const k of Object.keys(x).sort()) if (k !== 'duration_ms' && k !== 'timings') out[k] = normalize(x[k]);
+    // `confirmed`: 1.6's confirming of lost-looking bugs, run again alone, only adds evidence:
+    // on these deterministic fixtures every loss repeats, so the verdicts are the same.
+    // `detection.scope`: 1.6 names where the sample came from ("change" or "rule"). On these
+    // fixtures every guarded file is loaded by the changed tests, so the sample itself (sites,
+    // mutants, outcomes, all compared) is the same; only `old_tests.scope` existed before.
+    const isSampleScope = (k) => k === 'scope' && 'budget' in x;
+    for (const k of Object.keys(x).sort()) if (k !== 'duration_ms' && k !== 'timings' && k !== 'confirmed' && !isSampleScope(k)) out[k] = normalize(x[k]);
     return out;
   }
   return x;
@@ -207,10 +213,12 @@ test('mutants start while the old-tests baseline runs, within the job limit, and
 // own, the only key the frozen guard doesn't have, and they count exactly the guard's work.
 test('the per-phase timings are the only addition, and they account for every run, copy and snapshot', async () => {
   const bucketOf = (log) => {
+    // The own-code check's canary runs (src/own-code.js), after a baseline-red or nothing caught.
+    if (/-own-code-/.test(log)) return 'own_code';
     // Fast mode's changed-tests runs, on the new code or the base, are part of the old-tests baseline.
     if (/-changed-/.test(log)) return 'old_baseline';
-    if (/-m\d+-old-/.test(log)) return 'mutants.old';
-    if (/-m\d+-new-/.test(log)) return 'mutants.new';
+    if (/-m\d+-(?:settle-|confirm-)?old-/.test(log)) return 'mutants.old';
+    if (/-m\d+-(?:settle-|confirm-)?new-/.test(log)) return 'mutants.new';
     if (/-base-/.test(log)) return 'base_check';
     if (/-old-/.test(log)) return 'old_baseline';
     if (/-new-/.test(log)) return 'new_baseline';
@@ -234,7 +242,8 @@ test('the per-phase timings are the only addition, and they account for every ru
     const sides = new Set();
     const spy = async (ob, dir, o) => {
       const r = await runObligation(ob, dir, o);
-      const side = /-(m\d+-(?:old|new))-/.exec(o?.logName || '')?.[1];
+      // A confirming run (1.6) is a side of its own, with its own copy.
+      const side = /-(m\d+-(?:confirm-)?(?:old|new))-/.exec(o?.logName || '')?.[1];
       if (side) sides.add(side);
       const k = bucketOf(o?.logName || '');
       seen[k] ??= { runs: 0, run_ms: 0 };
@@ -251,6 +260,12 @@ test('the per-phase timings are the only addition, and they account for every ru
       assert.deepEqual(Object.keys(b).filter((k) => !(k in a)), ['timings'], `${name}: timings is the one new key`);
     }
     const t = b.timings;
+    // Canary runs make their own snapshot and come after the guard's own bookkeeping: counted apart.
+    if (seen.own_code) {
+      assert.equal(t.own_code?.runs, seen.own_code.runs, `${name}: own-code runs`);
+      assert.equal(t.own_code.result, 'own', `${name}: the copies ran their own code`);
+      delete seen.own_code;
+    } else assert.equal(t.own_code, undefined, `${name}: no own-code check`);
     for (const [k, v] of Object.entries(seen)) {
       assert.ok(!k.startsWith('unknown'), `${name}: a run the test can't place (${k})`);
       assert.equal(get(t, k).runs, v.runs, `${name}: ${k} runs`);

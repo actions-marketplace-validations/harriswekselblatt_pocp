@@ -31,7 +31,9 @@ const labelStep = (label, pr = pullRequestRef()) => `adds the \`${label}\` label
 // matching flag on verify before a merge, given by you, so a person step says so (`who`).
 const ACCEPT_FLAG = { [APPROVE_TESTS_LABEL]: 'accept-test-change', [APPROVE_POLICY_LABEL]: 'accept-policy-change', [APPROVE_INCONCLUSIVE_LABEL]: 'accept-inconclusive' };
 export const LOCAL_WHO = 'you, before merging (local mode)';
-const localStep = (label) => `in local mode you approve it before merging, after reading it: pocp verify --require-coverage --rerun <base>..HEAD --${ACCEPT_FLAG[label]} <head sha>`;
+const localStep = (label) => (label === APPROVE_TESTS_LABEL
+  ? 'in local mode you approve it yourself, after reading it, in your own terminal: pocp approve'
+  : `in local mode you approve it before merging, after reading it: pocp verify --require-coverage --rerun <base>..HEAD --${ACCEPT_FLAG[label]} <head sha>`);
 
 /** The step that approves `label`: a maintainer adds it (CI), or, in local mode, you pass verify's flag. `how` reads "a maintainer <how>adds…". */
 export function approvalStep(label, { local = false, how = '' } = {}) {
@@ -46,6 +48,19 @@ export const DONT_REWRITE = 'Do not squash, force-push, rewrite history or commi
 export const DONT_REWRITE_LOCAL = 'Do not squash, rewrite history or commit with --no-verify to get past this: keep the commit as it is and approve it before merging.';
 /** DONT_REWRITE for a list of steps: the local wording when a step is yours (local mode). */
 export const dontRewrite = (steps) => (steps.some((x) => x.who === LOCAL_WHO) ? DONT_REWRITE_LOCAL : DONT_REWRITE);
+
+/**
+ * For an agent that can't make a failing check pass. Without this, the only way to a commit
+ * is to change the tests, which POCP then hands to a person: that steers a stuck agent into
+ * the very edit POCP exists to catch. Stopping and saying why is the honest way out.
+ */
+export const STUCK = "if you can't make it pass, stop: leave the change uncommitted and tell the user what blocks you and why. Don't change the tests to get through: POCP flags a test change like that for a person.";
+
+/**
+ * Said with a held test change, before anyone asks a person to approve it: an approval is for
+ * a test change that is right on its own, not for one made only so a failing check would pass.
+ */
+export const BEFORE_ASKING = "before asking anyone to approve: if you changed or removed a test only so a failing check would pass, that isn't a fix. Undo it and fix the code, or stop and tell the user what blocks you. Ask for approval when the test change is right on its own (you added tests, the behavior is meant to change, or the old test was wrong), and say which.";
 
 /**
  * A check that didn't finish (timed out, killed, didn't start, exit 126/127) says nothing
@@ -126,7 +141,7 @@ export function gateRemedies(r) {
         code: 'failed_proof',
         what: `${p.id}: ${failed.join(', ')} failed on this exact code`,
         why: 'a required check fails, so the change would break what it protects.',
-        next: 'fix the code (not the tests), stage it, then pocp fix. The log path is in "pocp show" or the prove output.',
+        next: `fix the code (not the tests), stage it, then pocp fix. The log path is in "pocp show" or the prove output. ${STUCK[0].toUpperCase()}${STUCK.slice(1)}`,
         by: 'agent',
       });
     }
@@ -188,11 +203,11 @@ export function pendingApprovals(r) {
 
 /**
  * The hold explanation (hold.js) for what a passing gate leaves for a person, or null: the same
- * sentences as pendingApprovals' `why`, and the one command (none in local mode).
+ * sentences as pendingApprovals' `why`, and the one command (in local mode, the verify run you give).
  */
 export function pendingHold(r) {
   const needs = (r.warnings || []).flatMap((w) => (w.code === 'awaiting_test_approval' ? [{ label: APPROVE_TESTS_LABEL, verdict: w.verdict }] : w.code === 'awaiting_policy_approval' ? [{ label: APPROVE_POLICY_LABEL }] : []));
-  return holdExplanation(needs, { local: Boolean(r.local_mode) });
+  return holdExplanation(needs, { local: Boolean(r.local_mode), ...(r.local_base ? { localBase: r.local_base } : {}) });
 }
 
 /**

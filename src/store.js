@@ -5,7 +5,8 @@ import { PROOF_DIR } from './git.js';
 import { DEFAULT_GUARD_MODE, DEFAULT_GUARD_MUTANTS, DEFAULT_GUARD_SEED, effectiveGuardGlobs } from './guard.js';
 import { globProblem, matchGlob } from './glob.js';
 import { PocpBaseError } from './errors.js';
-import { packetProblem } from './records.js';
+import { missProblem, packetProblem, rulesShapeProblems } from './records.js';
+import { createContainer, UnsafePathError } from './contain.js';
 
 // Every finding verify can report. A repository chooses which ones fail verification
 // (`verify.fail_on`); the rest are reported as warnings. `invalid_policy` always fails.
@@ -130,13 +131,6 @@ function readJson(file, { checkFormat = false } = {}) {
   const problem = checkFormat ? formatProblem(value) : null;
   if (problem) throw new StoreError(`${file}: ${problem}`);
   return value;
-}
-
-function writeJsonAtomic(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
-  fs.renameSync(tmp, file);
 }
 
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
@@ -318,7 +312,19 @@ export function createFsStore(root) {
   const dir = path.join(root, PROOF_DIR);
   const p = (...parts) => path.join(dir, ...parts);
 
-  function readDirJson(sub, read = (file) => readJson(file, { checkFormat: true })) {
+  // Writes follow no link anywhere in .proof/ (src/contain.js): it is a plain folder of plain files.
+  const own = createContainer(root, { links: false });
+  const rel = (...parts) => [PROOF_DIR, ...parts].join('/');
+  const writeJson = (file, value) => own.replace(file, `${JSON.stringify(value, null, 2)}\n`);
+  // A record's id is part of a file name, never a path.
+  const recordRel = (sub, id) => {
+    if (typeof id !== 'string' || !id || id.includes('/') || id.includes('\0')) throw new UnsafePathError(`refused to write a record with the id ${JSON.stringify(id)}`);
+    return rel(sub, `${id}.json`);
+  };
+  const runsDir = () => own.mkdir(rel('runs'));
+
+  function readDirJson(sub, read) {
+    if (fs.existsSync(dir) && !fs.statSync(dir).isDirectory()) throw new StoreError(`${dir} is a file, not a folder: POCP keeps its records in a .proof/ folder (move the file away, then run pocp init)`);
     const d = p(sub);
     if (!fs.existsSync(d)) return [];
     return fs
@@ -336,33 +342,51 @@ export function createFsStore(root) {
     return packet;
   }
 
+  /** rules.json or config.json as written, or null when absent. Anything but an object is an error. */
+  function readPolicyFile(name) {
+    const file = p(name);
+    if (!fs.existsSync(file)) return null;
+    const value = readJson(file);
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new StoreError(`${file} must hold a JSON object`);
+    return value;
+  }
+  function readRules() {
+    const raw = readPolicyFile('rules.json') ?? {};
+    const problems = rulesShapeProblems(raw);
+    if (problems.length) throw new StoreError(`${p('rules.json')}: ${problems.slice(0, 3).join('; ')}`);
+    return rulesWithDefaults(raw);
+  }
+
+  function readMissFile(file) {
+    const miss = readJson(file, { checkFormat: true });
+    const problem = missProblem(miss, { id: path.basename(file, '.json') });
+    if (problem) throw new StoreError(`${file}: malformed miss: ${problem}`);
+    return miss;
+  }
+
   return {
     kind: 'fs',
     root,
     dir,
     exists: () => fs.existsSync(dir),
-    readConfig: () => withDefaults(fs.existsSync(p('config.json')) ? readJson(p('config.json')) : {}),
-    readRawRules: () => (fs.existsSync(p('rules.json')) ? readJson(p('rules.json')) : null),
-    readRawConfig: () => (fs.existsSync(p('config.json')) ? readJson(p('config.json')) : null),
-    readRules: () => rulesWithDefaults(fs.existsSync(p('rules.json')) ? readJson(p('rules.json')) : {}),
-    writeRules: (rules) => writeJsonAtomic(p('rules.json'), rules),
-    writeConfig: (config) => writeJsonAtomic(p('config.json'), config),
+    readConfig: () => withDefaults(readPolicyFile('config.json') ?? {}),
+    readRawRules: () => readPolicyFile('rules.json'),
+    readRawConfig: () => readPolicyFile('config.json'),
+    readRules,
+    writeRules: (rules) => writeJson(rel('rules.json'), rules),
+    writeConfig: (config) => writeJson(rel('config.json'), config),
     readPackets: () => readDirJson('packets', readPacketFile),
     readPacket: (id) => (fs.existsSync(p('packets', `${id}.json`)) ? readPacketFile(p('packets', `${id}.json`)) : null),
-    writePacket: (packet) => writeJsonAtomic(p('packets', `${packet.id}.json`), packet),
+    writePacket: (packet) => writeJson(recordRel('packets', packet.id), packet),
     packetRelPath: (id) => `${PROOF_DIR}/packets/${id}.json`,
-    readMisses: () => readDirJson('misses'),
-    readMiss: (id) => (fs.existsSync(p('misses', `${id}.json`)) ? readJson(p('misses', `${id}.json`), { checkFormat: true }) : null),
-    writeMiss: (miss) => writeJsonAtomic(p('misses', `${miss.id}.json`), miss),
+    readMisses: () => readDirJson('misses', readMissFile),
+    readMiss: (id) => (fs.existsSync(p('misses', `${id}.json`)) ? readMissFile(p('misses', `${id}.json`)) : null),
+    writeMiss: (miss) => writeJson(recordRel('misses', miss.id), miss),
     missRelPath: (id) => `${PROOF_DIR}/misses/${id}.json`,
-    runsDir: () => {
-      fs.mkdirSync(p('runs'), { recursive: true });
-      return p('runs');
-    },
-    appendLog: (name, entry) => {
-      fs.mkdirSync(p('runs'), { recursive: true });
-      fs.appendFileSync(p('runs', `${name}.jsonl`), `${JSON.stringify(entry)}\n`);
-    },
+    runsDir,
+    appendLog: (name, entry) => own.append(rel('runs', `${name}.jsonl`), `${JSON.stringify(entry)}\n`),
+    /** Write a cache file in .proof/runs. */
+    writeRun: (name, text) => own.replace(rel('runs', name), text),
     readLog: (name) => {
       const f = p('runs', `${name}.jsonl`);
       if (!fs.existsSync(f)) return [];
@@ -378,8 +402,8 @@ export function createFsStore(root) {
           }
         });
     },
-    lock: (name, fn) => withLock(p('runs', `${name}.lock`), fn),
-    lockAsync: (name, fn, opts) => withLockAsync(p('runs', `${name}.lock`), fn, opts),
+    lock: (name, fn) => runsDir() && withLock(p('runs', `${name}.lock`), fn),
+    lockAsync: async (name, fn, opts) => runsDir() && withLockAsync(p('runs', `${name}.lock`), fn, opts),
   };
 }
 
@@ -452,6 +476,11 @@ export function validateConfig(config) {
 
 const GUARD_STRENGTH = { off: 0, warn: 1, attest: 2, block: 3 };
 
+/** The loosening line for a repository that moved to local mode. */
+export const SWITCHED_TO_LOCAL = 'ci.mode switched to "local" (no CI)';
+/** The loosening line for a local-mode repository that says CI checks it from now on (the push gate's, engine/deep.js). */
+export const SWITCHED_FROM_LOCAL = 'ci.mode switched from "local" to CI (pocp ship and the pre-push hook stop refusing after this commit)';
+
 /** Ways the head config is looser than the base config (what fails, what's guarded). */
 export function configWeakening(base, head) {
   if (!base) return [];
@@ -465,7 +494,7 @@ export function configWeakening(base, head) {
   if (Number.isInteger(base.guard?.mutants) && !(head.guard?.mutants >= base.guard.mutants)) out.push(`guard.mutants lowered from ${base.guard.mutants}`);
   if (Number.isInteger(base.guard?.seed) && head.guard?.seed !== base.guard.seed) out.push(`guard.seed changed from ${base.guard.seed}`);
   // Local mode turns off what doctor checks of CI and makes you the approver: a change can't choose it for itself.
-  if ((base.ci?.mode ?? 'github') !== 'local' && head.ci?.mode === 'local') out.push('ci.mode switched to "local" (no CI)');
+  if ((base.ci?.mode ?? 'github') !== 'local' && head.ci?.mode === 'local') out.push(SWITCHED_TO_LOCAL);
   // Checks marked defer stop running at commit and run only in CI: a change can't choose that for itself.
   if (base.ci?.defer_heavy !== true && head.ci?.defer_heavy === true) out.push('ci.defer_heavy turned on (checks marked "defer": "ci" run in CI, not at commit)');
   for (const gl of base.ci?.files || []) if (!(head.ci?.files || []).includes(gl)) out.push(`ci.files no longer protects "${gl}"`);
@@ -493,6 +522,9 @@ export function configWeakening(base, head) {
     if (head.run?.env !== 'minimal') out.push('run.env changed from "minimal" to "inherit"');
     else for (const name of head.run?.env_allow || []) if (!(base.run.env_allow || []).includes(name)) out.push(`run.env_allow gained "${name}"`);
   }
+  // A linked folder isn't in the commit, so a new one lets checks run on code nobody sees.
+  const linked = new Set(linkList(base));
+  for (const dir of linkList(head)) if (!linked.has(dir)) out.push(`snapshot.link gained ${JSON.stringify(dir)} (until approved, checks run without that folder linked)`);
   return out;
 }
 
@@ -503,6 +535,9 @@ export function configWeakening(base, head) {
 export function deferAllowed(cfg) {
   return cfg?.ci?.defer_heavy === true && (cfg.ci.mode ?? 'github') === 'github';
 }
+
+/** The folders a config links into every check's copy. */
+const linkList = (c) => (Array.isArray(c?.snapshot?.link) ? c.snapshot.link : []);
 
 /** The stricter of two configs for verification settings (union of what fails or is required). */
 export function strictConfig(base, head) {
@@ -536,5 +571,7 @@ export function strictConfig(base, head) {
     out.run.env = 'minimal';
     out.run.env_allow = (out.run.env_allow || []).filter((n) => (base.run.env_allow || []).includes(n));
   }
+  // A folder is linked into the copies only once both sides link it.
+  out.snapshot.link = linkList(head).filter((dir) => linkList(base).includes(dir));
   return out;
 }

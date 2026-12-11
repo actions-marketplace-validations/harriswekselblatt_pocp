@@ -61,7 +61,7 @@ test('init --local writes ci.mode "local", installs the hooks and says what it g
   assert.match(r.stdout, /hooks installed in/);
   assert.match(r.stdout, /local mode \(ci\.mode "local"\): .*nothing blocks a merge.*--no-verify/);
   // No remote: the base it prints is the local main, not an origin/main that doesn't exist.
-  assert.match(r.stdout, /before merging: pocp verify --require-coverage --rerun main\.\.HEAD /);
+  assert.match(r.stdout, /before merging: pocp verify --require-coverage --rerun main\.\.HEAD$/m);
   assert.ok(!fs.existsSync(path.join(dir, '.github')), 'local mode writes no workflows');
   // Re-run on an existing .proof/: the mode is still set.
   const again = tmpRepo();
@@ -274,7 +274,9 @@ test('local mode end to end: a test edit commits without CI, you approve it in v
   git(dir, 'add', '-A');
   const fix = pocp(dir, ['fix', '--intent', 'one more test case']);
   assert.equal(fix.code, 0, fix.stdout + fix.stderr);
-  assert.match(fix.stdout, /committable now; the test change needs your approval before you merge \(local mode\)/);
+  assert.match(fix.stdout, /held for a person: the test change needs your approval before you merge \(local mode\)\. You can still commit\./);
+  // A good test change (here, one more test case) is not steered away from approval.
+  assert.match(fix.stdout, /first: .*Ask for approval when the test change is right on its own \(you added tests/);
   const commit = execGit(dir, ['commit', '-q', '-m', 'more tests']);
   assert.equal(commit.status, 0, commit.stderr);
   assert.match(commit.stderr + commit.stdout, /needs your approval before you merge \(local mode\)/);
@@ -288,8 +290,10 @@ test('local mode end to end: a test edit commits without CI, you approve it in v
   const range = 'main..HEAD';
   const waiting = pocp(dir, ['verify', '--require-coverage', '--rerun', range]);
   assert.equal(waiting.code, 1, waiting.stdout);
-  assert.match(waiting.stdout, /\[you, before merging \(local mode\)\] test_change: .*--accept-test-change <head sha>/);
-  assert.doesNotMatch(waiting.stdout, /label|pocp approve|push the commit/);
+  // The one command for a test change is pocp approve (test/e2e-approve-local.test.js); verify's
+  // own flag, used below, still approves for that run.
+  assert.match(waiting.stdout, /\[you, before merging \(local mode\)\] test_change: .*in your own terminal: pocp approve/);
+  assert.doesNotMatch(waiting.stdout, /label|push the commit/);
   assert.match(waiting.stdout, /keep the commit as it is and approve it before merging/);
   const approved = pocp(dir, ['verify', '--require-coverage', '--rerun', range, `--accept-test-change=${git(dir, 'rev-parse', 'HEAD')}`]);
   assert.equal(approved.code, 0, approved.stdout + approved.stderr);

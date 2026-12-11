@@ -1,6 +1,7 @@
 // Running checks: one check in a directory (runObligation), the runner's identity and lockfile
 // hash, signing, index flags that would hide edits, and the test guard's mechanical check with
 // its file-backed result cache.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as g from '../git.js';
@@ -12,11 +13,25 @@ import { randomId, sha256Hex } from '../hash.js';
 import { buildEnv } from '../runner.js';
 import { SLOT_ENV, acquireMachineSlot } from '../machine-slots.js';
 import { matchAny } from '../glob.js';
+import { pointEnvAtCopy } from '../own-code.js';
+import { logFileName } from '../contain.js';
+import { createLogDir } from '../workspace.js';
 
 const LOCKFILES = ['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'Cargo.lock', 'poetry.lock', 'go.sum', 'Gemfile.lock'];
 
 /** Check running for one engine, given the context it uses. */
 export function createRun({ root, store, VERSION, config, runner }) {
+  let realRootPath;
+  const realRoot = () => {
+    if (realRootPath === undefined) {
+      try {
+        realRootPath = fs.realpathSync(root);
+      } catch {
+        realRootPath = root;
+      }
+    }
+    return realRootPath;
+  };
   /**
    * What the guard's mechanical check runs for a packet: the required checks for the files it
    * covers (from the rules in force, so the change can't pick its own), and the source those
@@ -54,7 +69,7 @@ export function createRun({ root, store, VERSION, config, runner }) {
     }));
   }
   function guardCacheFile(key) {
-    return store.kind === 'fs' ? path.join(store.runsDir(), 'guard-cache', `${key}.json`) : null;
+    return store.kind === 'fs' ? path.join(store.dir, 'runs', 'guard-cache', `${key}.json`) : null;
   }
   function readGuardCache(key) {
     const f = guardCacheFile(key);
@@ -71,10 +86,12 @@ export function createRun({ root, store, VERSION, config, runner }) {
   function writeGuardCache(key, res) {
     const f = guardCacheFile(key);
     // Under load a run times out; caching that would make it stick until the code changes.
-    if (!f || res?.unfinished) return;
+    // Nor one where the checks didn't run the copy's code: that depends on how the project is
+    // installed, which the cache key doesn't see, so fixing the install must clear it.
+    // Nor a commit-phase result (deep-pending): the full check has not run.
+    if (!f || res?.unfinished || res?.pending || res?.own_code?.result === 'not-own') return;
     try {
-      fs.mkdirSync(path.dirname(f), { recursive: true });
-      fs.writeFileSync(f, JSON.stringify(res));
+      store.writeRun(`guard-cache/${key}.json`, JSON.stringify(res));
     } catch { /* the cache is best effort */ }
   }
 
@@ -83,7 +100,7 @@ export function createRun({ root, store, VERSION, config, runner }) {
    * In verify, pass `memo` and `subject`: the guard's runs then count toward verify's limit on
    * checks at once, and its new-code baseline is shared with verify's re-runs (memo.share).
    */
-  async function guardCheckFor(ob, { packet, required, guardInfo, base, rev, cfg, known, onPass, seed, memo, subject, ciResults = [] }) {
+  async function guardCheckFor(ob, { packet, required, guardInfo, base, rev, cfg, known, onPass, seed, memo, subject, ciResults = [], phase }) {
     const { checks, sourceGlobs, from } = guardInputs(packet, required);
     const files = new Set(ob.files);
     const changes = (guardInfo.changes || []).filter((c) => files.has(c.path) || (c.oldPath && files.has(c.oldPath)));
@@ -100,6 +117,9 @@ export function createRun({ root, store, VERSION, config, runner }) {
       checks,
       sourceGlobs,
       mutants: ob.mutants,
+      // A check with no timeout_ms of its own runs with the config's: the guard's bounded
+      // planted-bug limits never go above it.
+      defaultTimeoutMs: cfg.run.timeout_ms,
       seed: seed ?? ob.seed,
       links: cfg.snapshot.link,
       exclude: cfg.eval?.exclude || DEFAULT_EVAL_EXCLUDE,
@@ -107,6 +127,8 @@ export function createRun({ root, store, VERSION, config, runner }) {
       logPrefix: `guard-${packet.id}-${ob.id}`,
       known,
       onPass,
+      // 'commit': only the old tests on the new code, no planted bug (guard-check.js).
+      ...(phase ? { phase } : {}),
     });
     // Checks the packet chose itself (no rule requires one) could skip the changed tests.
     res.checks_from = from;
@@ -176,14 +198,33 @@ export function createRun({ root, store, VERSION, config, runner }) {
     return problems;
   }
 
+  // Where run logs go: .proof/runs, except in verify. Verify judges a commit it doesn't trust,
+  // and .proof/runs is in a checkout of that commit, so its logs go to a private temp folder.
+  const inVerify = new AsyncLocalStorage();
+  let verifyLogs = null;
+  function logPath(name) {
+    if (store.kind !== 'fs') return null;
+    if (inVerify.getStore()) return path.join((verifyLogs ||= createLogDir()).dir, logFileName(name, sha256Hex));
+    return path.join(store.runsDir(), logFileName(name, sha256Hex));
+  }
+  /** Run `fn` as part of verify: its logs are kept (and their folder returned by keepLogs) only if asked. */
+  const withVerifyLogs = (fn) => inVerify.run(true, fn);
+  function keepLogs() {
+    verifyLogs?.keep();
+    return verifyLogs?.dir ?? null;
+  }
+
   /** Run one obligation in `dir`; returns the runner result plus pass/fail. */
-  async function runObligation(ob, dir, { logName, keepCiFiles = false } = {}) {
+  async function runObligation(ob, dir, { logName, keepCiFiles = false, ownCode = false } = {}) {
     const cfg = config();
     const runId = randomId('r');
-    const logFile = store.kind === 'fs' ? path.join(store.runsDir(), `${logName || runId}.log`) : null;
+    const logFile = logPath(logName || runId);
     // SLOT_ENV: a pocp started inside this check doesn't wait for a machine-wide slot (this
     // process holds one for it); waiting for one would deadlock with a limit of 1.
     const env = buildEnv({ mode: cfg.run.env, allow: cfg.run.env_allow, extra: { POCP: '1', POCP_OBLIGATION: ob.id, [SLOT_ENV]: '1' }, keepCiFiles });
+    // The test guard, once a copy was shown to run the checkout's code: variables that point
+    // into the checkout point into the copy instead (src/own-code.js).
+    if (ownCode && dir !== root) pointEnvAtCopy(env, [root, realRoot()], dir);
     // The machine-wide limit on pocp processes running checks at once (src/machine-slots.js).
     // The wait comes before the runner starts its clock, so it never counts toward the
     // check's time limit or its duration_ms.
@@ -211,5 +252,5 @@ export function createRun({ root, store, VERSION, config, runner }) {
     return { ...res, passed, run_id: runId, started_at: startedAt, queued_ms: slot.queued_ms };
   }
 
-  return { guardInputs, guardCacheKey, readGuardCache, writeGuardCache, guardCheckFor, runnerIdentity, signingSetup, localSigners, flagProblem, cleanProblems, runObligation };
+  return { guardInputs, guardCacheKey, readGuardCache, writeGuardCache, guardCheckFor, runnerIdentity, signingSetup, localSigners, flagProblem, cleanProblems, runObligation, logPath, withVerifyLogs, keepLogs };
 }

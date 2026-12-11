@@ -137,6 +137,20 @@ What POCP does in every mode:
   the base branch's copy checked out in its own folder (as POCP's own workflow does).
 - Each re-run gets its own fresh copy of the commit's files, with no `.git`, so one check can't
   edit another check's files and nothing in the copy leads back to the repository.
+- A path in a commit, record or rule may be a link, or name `..`. Wherever POCP itself writes,
+  deletes, links or changes modes at such a path (old tests put back, planted bugs, dependency
+  links, replays, records, logs), it follows the folders first and refuses one that ends outside
+  the project or its copy (src/contain.js). A link at the path itself is never written through.
+  This matters most in verify, which writes as the job's own user even with `--isolate`.
+- verify's run logs go to a private temporary folder, not to the checkout it judges. A commit
+  whose `.proof/` holds a link or a submodule, or that tracks files in `.proof/runs/`, is refused
+  before anything is written; no label accepts it.
+- What that leaves: between POCP's check of a path and its write, a process still running as the
+  same user could swap a folder for a link (Node can't write relative to an open folder). POCP
+  writes to a copy before a check starts there or after it ended, but in cooperative mode a
+  check's leftover process could try, and can write as that user anyway. Workflow files and git hooks that `pocp init`,
+  `upgrade` and `hooks install` write for a maintainer are not checked this way: run them on a
+  branch you trust.
 - Every git call verify makes turns off what lets config run commands (`core.fsmonitor`, hooks,
   external diff and textconv drivers), ignores global and system config and replace refs, and
   doesn't inherit `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` or config-injecting variables.
@@ -291,7 +305,13 @@ re-run with it would find the same checks passing on the same code. A policy app
 taken this way (it changes which rules and signers judge the run), nor an inconclusive one (a
 check that didn't finish is decided by one that does). Without isolation, with `--ci-results`
 (which trusts what ran before verify), or with a custom `pocp-command`, there is no file, and an
-approval re-runs verify as before.
+approval re-runs verify as before. A `pocp-approve-tests` or `pocp-approve-workflow` label added
+while the head's first run is still going waits for that run in the concurrency group rather than cancelling it, and
+then the same rules apply: the label counts because a writer added it after that run started,
+and the run it waited for is the evidence. This never extends what a label covers: a push, a
+removed label, another approval or a retarget still cancels both runs, and the waiting label run
+reads the pull request afresh when it starts, so a label on a head that has since moved decides
+nothing.
 
 **Faster, trusting mode.** Running the tests first with `pocp ci-run` and passing
 `--ci-results` to verify skips the re-run of any check with a passing record. The tests run
@@ -332,8 +352,9 @@ anything pushed after approval would be approved too. One policy approval also a
 loosening in the change at once, including new signing keys.
 
 Bind approvals to the reviewed code. `--accept-test-change=<sha>` and
-`--accept-policy-change=<sha>` approve only when the head being verified is that commit. The
-GitHub example passes each label with the head at that moment, and verify's
+`--accept-policy-change=<sha>` approve only when the head being verified is that commit. A
+short id is looked up among commit ids only, never as a tag or branch of that name, and must match
+exactly one. The GitHub example passes each label with the head at that moment, and verify's
 `--label-freshness=github` asks GitHub's API whether the label still counts for that head: its
 last application is by someone with write access, after the head's first run of the workflow and
 after the pull request's latest force-push, or it carries over to a clean merge of the base
@@ -492,7 +513,31 @@ it. Approvals are `--accept-*` flags on that verify, so anything that can run co
 machine, an agent included, can approve its own test change or policy loosening: a local
 approval is not a person-only gate. Switching a repository to local mode is itself a policy
 loosening (`ci.mode switched to "local"`), so a pull request in a CI repository can't choose it
-for itself without `pocp-approve-policy`. Use local mode where the author is
+for itself without `pocp-approve-policy`.
+
+In deep mode a test change is committed after only "the old tests still pass on the new code";
+the planted-bug half runs after the commit, and `pocp ship` (and the pre-push hook) refuses until
+every such commit has a clean deep result or a person's approval (`pocp approve`). It looks at
+every commit about to leave, however many there are. Each commit is judged by the settings of
+the commit before it, so the gate also holds a commit that loosens those settings, and a commit
+with no parent whose test files arrive beside history POCP already knows (nothing to compare
+them with), each for a person. On a first push of everything there is no earlier state to
+compare with, and a repository's own first commit is taken as it is. Whether the gate refuses
+at all (local mode) is read from the settings committed where the range starts, never from the
+file on disk; with nothing shipped yet, it refuses if the disk or any commit in the range says
+local mode. Leaving local mode is held like any other loosening, and the gate goes on refusing
+until that commit has shipped. Moving to local mode is not held here: CI's verify judges it
+(`policy_loosened`). So a weakened
+test can sit in local history until that gate, and the gate is no stronger than the rest of
+local mode: a saved deep result and a saved approval are plain files in the repository's git
+folder, and anything that can write there as the same user, an agent included, can forge one,
+just as it can pass an `--accept-*` flag or push with `--no-verify`. `pocp approve` asks for a
+terminal and a typed word and refuses when it sees an agent's environment, which stops an agent
+approving by accident, not one that sets out to. The backstop is that `pocp ship` lists every
+result and approval it relied on, each time, with who approved and when: a record nobody made
+is in plain sight. Local mode stops quiet weakening, not a determined cheat on the same machine.
+With CI none of this is trusted: `verify --rerun` runs the whole check again and reads no saved
+result. Use local mode where the author is
 the only one merging and CI isn't available or worth its cost, not to keep out an agent that can
 run git itself.
 
@@ -535,16 +580,34 @@ run git itself.
   can't judge the change, and a person must. The base is checked per required check, so a
   check that was already red hides any behavior change it would otherwise have caught.
   Only a check that runs to the end and fails catches a mutant; a timeout, a kill, a spawn
-  error or exit 126/127 is retried once (for a timeout, with 3× the time limit but at most
-  5× the check's measured time on the new code, or 30 s if that's more) and, if it still
-  doesn't finish, leaves the mutant not measured. Any not-measured mutant, on either side,
-  makes the result `inconclusive` (a person decides), never a pass. So a mutant the old tests
-  hang on for real (an infinite loop) can't be used to slip a weakened test through, but a
-  slow or overloaded machine, or a suite near its timeout, costs friction: more inconclusive
-  results that need a person or a re-run with `--force`. The cap bounds what a hung mutant
-  costs: on a suite with a 10-minute limit that takes 1 minute, the run plus a 5-minute retry
-  (it was 40 minutes uncapped). A mutant that only slows the code more than 5× and then fails
-  is not measured either, so the cap can add inconclusive results; it never adds a pass. A test runner that dies by a signal on a mutant (a native crash)
+  error or exit 126/127 is retried once (a mutant run's first limit is 5× the check's
+  measured time on the new code, at least 30 s, never above its own limit; a timeout is
+  retried with 2× that, never above its own limit) and, if it still
+  doesn't finish, leaves the mutant not measured on that side. A mutant the old tests didn't
+  finish on also runs against the new tests; if they catch it, nothing can have been lost
+  on it. Up to 3 mutants still in doubt are then *settled*: the side in doubt runs again
+  alone, after every other run has ended, and a run that finishes counts. Any mutant still
+  in doubt makes the result `inconclusive` (a person decides), never a pass. So a mutant the
+  old tests hang on for real (an infinite loop) hangs when settled too, and can't be used to
+  slip a weakened test through; settling the old side first means a weakened test whose old
+  version was only slow is caught as a drop. A machine busy only part of the time no longer
+  costs a person's review; one overloaded throughout, or a suite near its timeout, still
+  does (more than 3 mutants in doubt, or runs that don't finish even alone). The bounded
+  limits cap what a hung mutant costs: on a suite with a 10-minute limit that takes 1 minute,
+  a 5-minute run plus a 10-minute retry on the old side, 5 minutes on the new side, and 5
+  more if settled. A mutant that slows the code more than 10× and then fails is not measured
+  either, so the bounds can add inconclusive results; they never add a pass, and they never
+  drop or replace a sampled mutant: the sample and its pool are unchanged.
+  A mutant that looks lost (the old tests caught it, the new tests missed it) is *confirmed*:
+  both sides run again alone. Under load a test can fail for a reason of its own (its own
+  per-test timeout), which reads as a catch, and a bug in a file the change never touched
+  then looked lost on a change that only added a test. Only a loss seen again is
+  `detection-dropped`; one that doesn't repeat is unresolved, `inconclusive` (held, never
+  passed). An attacker gains nothing from this: a test deleted for real loses the mutant
+  again when run alone, so the loss repeats; making the old tests' catch flaky (code that
+  behaves at random) only turns the drop into an unresolved hold, which still blocks, and no
+  number of re-runs makes it pass. At most 3 losses are confirmed per check; the rest count
+  as losses, as before. A test runner that dies by a signal on a mutant (a native crash)
   counts as not measured, not caught, so it too is inconclusive. Only mutant runs are
   retried: a baseline run that doesn't finish blocks without a retry. If the old tests
   don't finish on the new code (a timeout, a signal, a spawn error) but pass on the base,

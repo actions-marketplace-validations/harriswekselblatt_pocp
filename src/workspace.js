@@ -4,7 +4,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { onCleanup } from './exit.js';
 import { ownedPrefix, sweepProductTemp } from './temp-sweep.js';
+import { createContainer } from './contain.js';
 import { blobBuffer, checkoutIndexTo, checkoutRevTo, indexEntries, isProofPath } from './git.js';
+import { inRepoLinks, linkOwnEntries } from './own-code.js';
 
 // Where dependency folders (snapshot.link) are linked from: the repository, or, under
 // `pocp verify --isolate --install`, the sealed copy the isolated install made (src/isolate.js),
@@ -14,14 +16,22 @@ export function useDependencyRoot(dir) {
   depsRoot = dir;
 }
 
-function linkDeps(root, dir, links = []) {
+// `own`: a folder whose entries link into the repository's own files (workspace packages,
+// npm link) is linked entry by entry, those entries pointing into this copy (src/own-code.js).
+// Only the test guard asks for it, and only after a copy was shown to run the checkout's code.
+function linkDeps(root, dir, links = [], { own = false } = {}) {
   for (const rel of links) {
     if (!rel || rel.includes('..') || path.isAbsolute(rel)) continue;
-    const src = path.join(depsRoot || root, rel);
+    const from = depsRoot || root;
+    const src = path.join(from, rel);
     const dest = path.join(dir, rel);
     if (fs.existsSync(src) && !fs.existsSync(dest)) {
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.symlinkSync(src, dest);
+      // A commit may have made a folder above it a link: refused when that leads out of the copy.
+      const copy = createContainer(dir);
+      if (copy.kind(rel) !== null) continue; // a link to nothing, as committed
+      const inRepo = own ? inRepoLinks(from, rel) : [];
+      if (inRepo.length) linkOwnEntries(from, dir, rel, inRepo);
+      else copy.linkTo(rel, src);
     }
   }
 }
@@ -81,44 +91,53 @@ export function liveTempDirs() {
 }
 
 /**
+ * A private folder for a verify's run logs (only this user can enter it). Removed when pocp
+ * exits, unless `keep()` was called: a failed check's full output is worth having, and a later
+ * pocp run removes the folder (src/temp-sweep.js).
+ */
+export function createLogDir() {
+  const dir = makeTempDir('logs');
+  const cleanup = () => fs.rmSync(dir, { recursive: true, force: true });
+  const unregister = onCleanup(cleanup);
+  return { dir, keep: unregister };
+}
+
+/**
  * Export the index to a temporary folder for snapshot-mode proofs.
  * Exported files are read-only (`readOnly`) and hashed so changes during a run can be detected.
  */
-export function createIndexSnapshot(root, { links = [], readOnly = true } = {}) {
+export function createIndexSnapshot(root, { links = [], readOnly = true, ownLinks = false } = {}) {
   const dir = makeTempDir('snap');
   const cleanup = () => removeDir(dir);
   track(dir, cleanup);
   try {
-    return fillIndexSnapshot(root, dir, { links, readOnly, cleanup });
+    return fillIndexSnapshot(root, dir, { links, readOnly, cleanup, ownLinks });
   } catch (err) {
     cleanup();
     throw err;
   }
 }
 
-function fillIndexSnapshot(root, dir, { links, readOnly, cleanup }) {
+function fillIndexSnapshot(root, dir, { links, readOnly, cleanup, ownLinks = false }) {
   checkoutIndexTo(root, `${dir}/`);
   const entries = indexEntries(root).filter((e) => e.stage === 0 && e.mode !== '160000' && !isProofPath(e.path));
   // checkout-index skips skip-worktree entries (sparse checkouts); write those from their blobs
   // so the snapshot holds exactly what is staged.
+  const copy = createContainer(dir);
   for (const e of entries) {
     const full = path.join(dir, e.path);
     if (fs.existsSync(full) || isLink(full)) continue;
-    fs.mkdirSync(path.dirname(full), { recursive: true });
     const data = blobBuffer(root, e.sha);
-    if (e.mode === '120000') fs.symlinkSync(data.toString('utf8'), full);
-    else fs.writeFileSync(full, data, { mode: e.mode === '100755' ? 0o755 : 0o644 });
+    if (e.mode === '120000') copy.linkAsCommitted(e.path, data.toString('utf8'));
+    else copy.write(e.path, data, { mode: e.mode === '100755' ? 0o755 : 0o644 });
   }
   const files = entries.map((e) => ({ path: e.path, mode: e.mode }));
   if (readOnly) {
     for (const f of files) {
-      const full = path.join(dir, f.path);
-      if (fs.existsSync(full) && !fs.lstatSync(full).isSymbolicLink()) {
-        fs.chmodSync(full, f.mode === '100755' ? 0o555 : 0o444);
-      }
+      copy.chmod(f.path, f.mode === '100755' ? 0o555 : 0o444);
     }
   }
-  linkDeps(root, dir, links);
+  linkDeps(root, dir, links, { own: ownLinks });
 
   const hash = () => {
     const h = crypto.createHash('sha256');
@@ -154,9 +173,9 @@ export function createRevCheckout(root, rev, { links = [] } = {}) {
  * shaped like an index snapshot: no .git, dependency folders linked. Used by the test guard,
  * which must build the same folder at the gate (staged code) and in CI (a commit).
  */
-export function createTreeSnapshot(root, rev, { links = [] } = {}) {
+export function createTreeSnapshot(root, rev, { links = [], ownLinks = false } = {}) {
   if (!rev) {
-    const snap = createIndexSnapshot(root, { links, readOnly: false });
+    const snap = createIndexSnapshot(root, { links, readOnly: false, ownLinks });
     return { dir: snap.dir, cleanup: snap.cleanup };
   }
   const dir = makeTempDir('tree');
@@ -171,7 +190,7 @@ export function createTreeSnapshot(root, rev, { links = [] } = {}) {
   } finally {
     fs.rmSync(indexFile, { force: true });
   }
-  linkDeps(root, dir, links);
+  linkDeps(root, dir, links, { own: ownLinks });
   return { dir, cleanup };
 }
 
